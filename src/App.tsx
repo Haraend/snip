@@ -16,9 +16,10 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
-  type AppInfo, api, baseName, type ClipEntry, errorText, type ExportPrefs, isVideo, type MediaInfo, type OpenInfo, type Outcome,
+  type AppInfo, api, baseName, errorText, type ExportPrefs, isVideo, type MediaInfo, type OpenInfo, type Outcome,
   type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
+import { isInside } from "@/lib/clip-tree";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -50,9 +51,7 @@ export default function App() {
   const [view, setView] = useState<View>("player");
   const [dir, setDir] = useState<string | null>(null);
   const [transientDir, setTransientDir] = useState<string | null>(null);
-  const [entries, setEntries] = useState<ClipEntry[]>([]);
-  const [listLoading, setListLoading] = useState(false);
-  const [listError, setListError] = useState<string | null>(null);
+  const [listReload, setListReload] = useState(0);
   const [listOpen, setListOpen] = useState(() => localStorage.getItem(LIST_KEY) !== "closed");
   const [opened, setOpened] = useState<OpenInfo | null>(null);
   const [probe, setProbe] = useState<Probe | null>(null);
@@ -105,29 +104,9 @@ export default function App() {
 
   // ---------- clip list ----------
 
-  const loadList = useCallback(async (d: string | null) => {
+  const loadList = useCallback((d: string | null) => {
     setDir(d);
-    setListError(null);
-    if (!d) {
-      setEntries([]);
-      return;
-    }
-    setListLoading(true);
-    try {
-      setEntries(await api.listFolder(d));
-    } catch (e) {
-      setEntries([]);
-      setListError(errorText(e));
-    } finally {
-      setListLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const un = listen<ClipEntry>("clip-meta", ({ payload }) => setEntries((es) => es.map((e) => (e.path === payload.path ? payload : e))));
-    return () => {
-      void un.then((f) => f());
-    };
+    setListReload((n) => n + 1);
   }, []);
 
   // ---------- opening media ----------
@@ -183,7 +162,7 @@ export default function App() {
         .catch((e) => {
           if (mediaRef.current === o) setStatus({ kind: "error", message: errorText(e) });
         });
-      if (o.folder && o.folder !== dir) {
+      if (o.folder && !isInside(o.folder, dir)) {
         const known = info && (info.folders.includes(o.folder) || info.exportDir === o.folder);
         if (!known) setTransientDir(o.folder);
         void loadList(o.folder);
@@ -431,15 +410,12 @@ export default function App() {
               className={cn(narrow && "absolute inset-y-0 left-0 z-30 shadow-pop")}
               title={listTitle}
               dir={dir}
-              entries={entries}
-              loading={listLoading}
-              error={listError}
+              reloadKey={listReload}
+              settings={info?.settings ?? null}
               activePath={opened?.path ?? null}
               canTrash={dir === exportDir}
               onOpen={(e) => void openFile(e.path)}
-              onRefresh={() => void loadList(dir)}
               onCollapse={() => toggleList(false)}
-              onRemoved={(p) => setEntries((es) => es.filter((e) => e.path !== p))}
             />
           )}
           <div className="flex min-w-0 flex-1 flex-col">

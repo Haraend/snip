@@ -32,6 +32,15 @@ export interface Settings {
   copyOnFinish: boolean;
   gpu: boolean;
   export: ExportPrefs | null;
+  clipSort: ClipSort;
+  expanded: Record<string, string[]>;
+}
+
+export type SortKey = "modified" | "created" | "name" | "size" | "length";
+
+export interface ClipSort {
+  key: SortKey;
+  desc: boolean;
 }
 
 export interface SizePreset {
@@ -83,8 +92,23 @@ export interface ClipEntry {
   name: string;
   size: number;
   modified: number;
+  created: number;
+  /** Folder relative to the searched location (search results only). */
+  folder: string | null;
   meta: ClipMeta | null;
   thumb: string | null;
+}
+
+export interface FolderEntry {
+  path: string;
+  name: string;
+  /** Clips directly inside; null when the folder cannot be read. */
+  clips: number | null;
+}
+
+export interface Listing {
+  folders: FolderEntry[];
+  clips: ClipEntry[];
 }
 
 export interface MediaSrc {
@@ -202,7 +226,9 @@ export const api = {
   toolsStatus: () => invoke<ToolsStatus>("tools_status"),
   installFfmpeg: () => invoke<void>("install_ffmpeg"),
   cancelInstall: () => invoke<void>("cancel_install"),
-  listFolder: (dir: string) => invoke<ClipEntry[]>("list_folder", { dir }),
+  listFolder: (dir: string, sort: ClipSort, fresh: boolean) => invoke<Listing>("list_folder", { dir, sort, fresh }),
+  searchFolder: (dir: string, query: string, sort: ClipSort) => invoke<ClipEntry[]>("search_folder", { dir, query, sort }),
+  saveListState: (dir: string, expanded: string[], sort: ClipSort) => invoke<void>("save_list_state", { dir, expanded, sort }),
   clipEntry: (path: string) => invoke<ClipEntry>("clip_entry", { path }),
   openMedia: (path: string) => invoke<OpenInfo>("open_media", { path }),
   probeMedia: (path: string) => invoke<Probe>("probe_media", { path }),

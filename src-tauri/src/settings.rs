@@ -1,7 +1,10 @@
 //! Persisted settings (JSON in the app config dir).
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crate::library::Sort;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -16,11 +19,15 @@ pub struct Settings {
     pub gpu: bool,
     /// Last export choices, owned by the UI.
     pub export: Option<serde_json::Value>,
+    /// Clip list order. Written by `save_list_state`, not by `save_settings`.
+    pub clip_sort: Sort,
+    /// Expanded folders per location.
+    pub expanded: HashMap<String, Vec<String>>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { folders: None, output_dir: None, ffmpeg_path: None, copy_on_finish: true, gpu: true, export: None }
+        Settings { folders: None, output_dir: None, ffmpeg_path: None, copy_on_finish: true, gpu: true, export: None, clip_sort: Sort::default(), expanded: HashMap::new() }
     }
 }
 

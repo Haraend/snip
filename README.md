@@ -6,7 +6,7 @@ A video player that trims and compresses clips, so a game or screen recording ca
 double-click a clip → set in and out → Export → Ctrl+V in Discord.
 
 - **Sidebar**: pinned folders (the OS Videos folder by default), the folder of a file you opened (pin it with one click), and **Exports**.
-- **Clip list**: the video files in a folder (not recursive), newest first, with thumbnail, duration, size and age, plus a filter box. Thumbnails and durations are made in the background (a few at a time) and cached by path + modified time + size, so reopening a folder is instant. The list is virtualised.
+- **Clip list**: a folder tree for the selected location. Subfolders come first and expand in place, to any depth; each shows how many clips it holds, and expanded folders are remembered per location. Clips show thumbnail, duration, size and date. Sort by date modified (default), date created, name (natural, case-insensitive), size or length, ascending or descending; the choice is saved. The filter box searches the whole location (up to 8 levels deep, 500 matches) and lists matches with their folder. Up/Down move, Right/Left expand and collapse, Enter opens. Thumbnails and durations are made in the background (a few at a time) for expanded folders only and cached by path + modified time + size. The list is virtualised. Hidden folders and symlinked or junctioned folders are skipped.
 - **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s.
 - **Export**: one strip under the timeline with a live estimate of what you'll get (resolution, fps, bitrate, size).
 - **After an export** the file is on the clipboard (CF_HDROP on Windows, file URL on macOS, `text/uri-list` + `x-special/gnome-copied-files` on X11), so Ctrl+V in Discord attaches it. The result row also has Copy file, Show in folder and Open.
@@ -85,7 +85,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored download_every_plat
 
 ## Limitations
 
-- Folders are listed non-recursively.
+- Clips sorted by length keep unknown durations last until the background probe finishes.
 - No timeline zoom and no audio waveform. On long recordings, use the hover preview and the frame-step keys.
 - Dragging the exported file out of the window into another app isn't supported (`tauri-plugin-drag` needs an older Tauri). Use Copy file and paste instead.
 - Stream copy cuts start at a keyframe, so they can begin a little before the in point.
