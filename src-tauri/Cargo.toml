@@ -2,6 +2,9 @@
 name = "snip"
 version = "0.2.0"
 edition = "2021"
+description = "Clip player, trimmer and compressor"
+license = "MIT"
+repository = "https://github.com/Haraend/snip"
 publish = false
 
 [lib]

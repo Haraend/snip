@@ -859,6 +859,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             let config_file = app.path().app_config_dir()?.join("settings.json");
+            // Carry settings over from the identifier used before 0.3.0.
+            let old = config_file.parent().and_then(Path::parent).map(|d| d.join("dev.tinytools.snip").join("settings.json"));
+            if let Some(old) = old.filter(|o| o.is_file() && !config_file.exists()) {
+                let _ = config_file.parent().map(std::fs::create_dir_all);
+                let _ = std::fs::copy(old, &config_file);
+            }
             let data_dir = app.path().app_data_dir()?;
             let cache = Cache { root: app.path().app_cache_dir()? };
             std::fs::create_dir_all(&cache.root)?;
