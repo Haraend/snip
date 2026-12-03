@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Generate all app icons from a flat colour + a lucide icon.
-#   ../dev scripts/icon.sh '#5b6ee1' arrow-down-to-line
+#   scripts/icon.sh '#5b6ee1' arrow-down-to-line
 # Renders icon.svg -> app-icon.png -> src-tauri/icons/* (png, icns, ico).
 set -euo pipefail
 cd "$(dirname "$0")/.."

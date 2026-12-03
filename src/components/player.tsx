@@ -269,15 +269,10 @@ export function Player({
             <EmptyState
               icon={<Film />}
               title="Open a clip"
-              description={
-                <>
-                  Pick one from the list, drop a video here, or press <Kbd>Ctrl</Kbd> <Kbd>O</Kbd>.
-                </>
-              }
               action={
                 <Button onClick={onOpen}>
                   <FolderOpen />
-                  Open file
+                  Open file <Kbd>Ctrl</Kbd> <Kbd>O</Kbd>
                 </Button>
               }
             />

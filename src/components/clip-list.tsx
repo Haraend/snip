@@ -410,15 +410,18 @@ export function ClipList({
       case "ArrowUp":
         moveTo(at < 0 ? step(-1, 1) : step(at, -1));
         break;
+      // Left and right belong to folders; on a clip row they reach the player and seek.
       case "ArrowRight":
-        if (row?.kind === "folder") {
-          if (!row.open) toggle(row.folder.path);
-          else if (rows[at + 1]?.depth > row.depth) moveTo(step(at, 1));
-        }
+        if (row?.kind !== "folder" || k.shiftKey) {
+          handled = false;
+        } else if (!row.open) toggle(row.folder.path);
+        else if (rows[at + 1]?.depth > row.depth) moveTo(step(at, 1));
         break;
       case "ArrowLeft":
-        if (row?.kind === "folder" && row.open) toggle(row.folder.path);
-        else if (row && row.kind !== "note" && row.parent !== dir) {
+        if (row?.kind !== "folder" || k.shiftKey) {
+          handled = false;
+        } else if (row.open) toggle(row.folder.path);
+        else if (row.parent !== dir) {
           const p = rows.findIndex((r) => r.kind === "folder" && r.folder.path === row.parent);
           if (p >= 0) moveTo(p);
         }

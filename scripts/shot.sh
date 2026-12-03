@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Launch the built app headlessly (Xvfb) and save a screenshot. Run via ../dev.
+# Launch the built app headlessly (Xvfb) and save a screenshot. Needs xvfb-run, xdotool and ImageMagick.
 #
-#   ../dev scripts/shot.sh .shots/main.png
-#   ../dev scripts/shot.sh .shots/menu.png 'xdotool mousemove 900 20 click 1; sleep 0.5'
-#   SHOT_SIZE=720x480 SHOT_WAIT=10 ../dev scripts/shot.sh .shots/light.png
-#   SHOT_ARG=/path/to/clip.mp4 ../dev scripts/shot.sh .shots/open.png   (file argument, like a double-click)
+#   scripts/shot.sh .shots/main.png
+#   scripts/shot.sh .shots/menu.png 'xdotool mousemove 900 20 click 1; sleep 0.5'
+#   SHOT_SIZE=720x480 SHOT_WAIT=10 scripts/shot.sh .shots/light.png
+#   SHOT_ARG=/path/to/clip.mp4 scripts/shot.sh .shots/open.png   (file argument, like a double-click)
 #
 # Arg 2 is an optional bash snippet run inside the X session before the shot
 # (xdotool for mouse/keyboard: `xdotool mousemove X Y click 1`, `xdotool type 'text'`, `xdotool key Return`).

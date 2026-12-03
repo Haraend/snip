@@ -70,7 +70,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
       [[[mod, "F"]], "Filter (Esc: back to the player)"],
       [[[mod, "↓"], [mod, "↑"]], "Open next / previous clip"],
       [[["↑"], ["↓"]], "Move in the list (focused)"],
-      [[["←"], ["→"]], "Collapse / expand a folder"],
+      [[["←"], ["→"]], "Collapse / expand a folder (on a clip: seek)"],
       [[["Enter"]], "Open the clip"],
       [[["X"]], "Select / deselect the clip"],
       [[[mod, "A"]], "Select all visible clips"],

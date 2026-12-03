@@ -149,7 +149,7 @@ export function Timeline({
           <div className="absolute inset-y-0 right-0 bg-overlay" style={{ left: pct(sel.end) }} />
         </div>
         {/* Segment frames: the active one full, the others dimmer. */}
-        {segments.list.map((x, i) =>
+        {duration > 0 && segments.list.map((x, i) =>
           i === segments.active ? null : (
             <div
               key={x.start}
@@ -158,12 +158,16 @@ export function Timeline({
             />
           ),
         )}
-        <div
-          className="pointer-events-none absolute inset-y-0 rounded-md border-2 border-accent"
-          style={{ left: pct(sel.start), width: `calc(${pct(sel.end)} - ${pct(sel.start)})` }}
-        />
-        <Handle side="in" left={pct(sel.start)} active={drag === "in"} onPointerDown={down("in")} />
-        <Handle side="out" left={pct(sel.end)} active={drag === "out"} onPointerDown={down("out")} />
+        {duration > 0 && (
+          <>
+            <div
+              className="pointer-events-none absolute inset-y-0 rounded-md border-2 border-accent"
+              style={{ left: pct(sel.start), width: `calc(${pct(sel.end)} - ${pct(sel.start)})` }}
+            />
+            <Handle side="in" left={pct(sel.start)} active={drag === "in"} onPointerDown={down("in")} />
+            <Handle side="out" left={pct(sel.end)} active={drag === "out"} onPointerDown={down("out")} />
+          </>
+        )}
         {/* Hover line */}
         {hover != null && !drag && <div className="pointer-events-none absolute inset-y-0 w-px bg-fg-faint" style={{ left: pct(hover) }} />}
         {/* Playhead */}

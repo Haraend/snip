@@ -1,6 +1,31 @@
 # Snip
 
-![Snip with a clip loaded](docs/screenshot.png)
+A video player that trims and compresses clips. Small download, keyboard-driven, for Windows, macOS and Linux.
+
+![Snip with a clip open and a range selected](docs/screenshot.png)
+
+## Download
+
+Get the latest build from [Releases](https://github.com/Haraend/snip/releases/latest).
+
+| System | File | Notes |
+| --- | --- | --- |
+| Windows 10/11 | `Snip_<version>_x64-setup.exe` | Installer, per user, no admin rights. Registers Snip under "Open with" for video files. |
+| Windows 10/11 | `Snip_<version>_x64-portable.exe` | Single file, nothing installed. Needs the WebView2 runtime, which Windows 10 and 11 include. |
+| macOS (Apple Silicon) | `Snip_<version>_aarch64.dmg` | Compiles in CI; not yet run on a Mac. |
+| Linux | `.deb`, `.rpm`, `.AppImage` | Needs WebKitGTK 4.1 and GStreamer plugins for playback. |
+
+The builds are not code-signed. On Windows, SmartScreen shows a warning: choose "More info", then "Run anyway". To update, run a newer installer over the old one; settings are kept.
+
+Snip needs ffmpeg and can download it on first run (see [ffmpeg](#ffmpeg)).
+
+## Screenshots
+
+| Segments and reel | Export settings | Batch export |
+| --- | --- | --- |
+| ![Two segments on the timeline and a reel of three pieces](docs/segments-reel.png) | ![The export settings dialog](docs/export-settings.png) | ![Three clips selected in the folder tree](docs/batch.png) |
+
+## What it does
 
 A video player that trims and compresses clips: open a clip, set in and out, Export, paste the file.
 
@@ -157,7 +182,11 @@ If none is found, the first-run screen offers **Download** (with progress and Ca
 | macOS arm64 / x86_64 | martin-riedl.de latest release, ffmpeg + ffprobe zips |
 | Linux x86_64 / arm64 | johnvansickle.com release static `.tar.xz` |
 
+These are third-party builds fetched over HTTPS. Snip does not check them against a pinned checksum; to use a build you trust, install ffmpeg yourself or point Snip at it with **Locate…**.
+
 ## Build
+
+Needs Rust, Node, pnpm and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system.
 
 ```sh
 pnpm install
@@ -179,3 +208,16 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored download_every_plat
 - On macOS, the downloaded ffmpeg is run as is. Whether Gatekeeper accepts it depends on how the builds are signed (untested).
 - A Matroska file with a non-zero start time shows a list duration that includes the offset. The player uses the real length.
 - A file that is still being recorded plays up to its size at the time it was opened.
+
+## Platform status
+
+Built and tested on Linux. Windows is the main target. The macOS build compiles in CI and has not been run.
+
+## Credits
+
+- Media work is done by [ffmpeg](https://ffmpeg.org/).
+- The screenshots use NASA footage, which is in the public domain: "Earth in 4K – Space Station Expedition 67-68 Edition" (NASA Johnson Space Center) and "Artemis I Launch" (NASA Marshall Space Flight Center).
+
+## Licence
+
+[MIT](LICENSE)
