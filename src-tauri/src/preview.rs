@@ -1,142 +1,138 @@
-//! Preview proxies: when the webview is unlikely to play a file (or it failed to), a playable MP4
-//! is made in the cache. H.264 is remuxed (about a second); everything else gets a fast 720p
-//! transcode. Proxies always start at timestamp 0, and export times are relative to the source's
-//! start, so a time on the proxy's timeline is the same time for an export of the original.
+//! Preview playback. The webview always tries the file itself first, from the sources listed by
+//! `source_order`. When it cannot play it, ffmpeg streams fragmented MP4 from the requested
+//! time (`live_args`, served by `media.rs`). A live stream starts at 0, and ffmpeg's input
+//! `-ss` is relative to the source's start time, so a time on the stream's timeline (plus the
+//! start offset the player asked for) is the same time for an export of the original.
 
-use serde::Serialize;
 use std::ffi::OsString;
 use std::path::Path;
 
 use crate::osargs;
 use crate::probe::Probe;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ProxyMode {
-    Remux,
-    Transcode,
+pub enum SourceKind {
+    Http,
+    Asset,
 }
 
-/// Whether the webview on `os` should play this file as is. Conservative: a wrong "yes" only
-/// costs a failed load (the frontend then asks for a proxy), a wrong "no" costs a remux.
-pub fn direct_playable(p: &Probe, ext: &str, os: &str) -> bool {
-    let Some(v) = &p.video else { return false };
-    // Players disagree on how a non-zero start is shown; a proxy starts at 0.
-    if p.start_time.abs() > 0.05 {
-        return false;
-    }
-    let ext = ext.to_ascii_lowercase();
-    let mp4ish = p.is_format("mp4") || p.is_format("mov");
-    let webm = p.is_format("webm") && ext == "webm";
-    let mkv = p.is_format("matroska") && !webm;
-    let container_ok = mp4ish || (webm && os != "macos") || (mkv && os == "linux");
-    let eight_bit = matches!(v.pix_fmt.as_str(), "yuv420p" | "yuvj420p" | "nv12" | "");
-    let video_ok = match v.codec.as_str() {
-        "h264" => eight_bit,
-        "hevc" => os == "macos" || os == "linux",
-        "vp8" | "vp9" => os != "macos",
-        "av1" => os == "windows",
-        _ => false,
-    };
-    let audio_ok = p.audio.first().is_none_or(|a| match a.codec.as_str() {
-        "aac" | "mp3" => true,
-        "opus" | "vorbis" | "flac" => os != "macos" || (mp4ish && a.codec == "flac"),
-        _ => false,
-    });
-    container_ok && video_ok && audio_ok
-}
-
-/// Remux when the video stream can go into MP4 as is, else transcode.
-pub fn proxy_mode(p: &Probe, force_transcode: bool) -> ProxyMode {
-    let remuxable = p.video.as_ref().is_some_and(|v| v.codec == "h264" && matches!(v.pix_fmt.as_str(), "yuv420p" | "yuvj420p" | ""));
-    if remuxable && !force_transcode {
-        ProxyMode::Remux
-    } else {
-        ProxyMode::Transcode
+/// Where the webview should try to load a file from, best first. Windows: real HTTP is the
+/// fastest path into WebView2 for multi-GB files. macOS: WKWebView plays the asset scheme
+/// well. Linux: GStreamer cannot read the asset scheme.
+pub fn source_order(os: &str) -> &'static [SourceKind] {
+    match os {
+        "windows" => &[SourceKind::Http, SourceKind::Asset],
+        "macos" => &[SourceKind::Asset, SourceKind::Http],
+        _ => &[SourceKind::Http],
     }
 }
 
-/// ffmpeg args making the proxy (with `-progress pipe:1`).
-pub fn proxy_args(p: &Probe, mode: ProxyMode, input: &Path, output: &Path) -> Vec<OsString> {
-    let mut a = osargs!["-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats", "-i", input];
-    a.extend(osargs!["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]);
-    let audio_copy = p.audio.first().is_some_and(|t| matches!(t.codec.as_str(), "aac" | "mp3"));
-    match mode {
-        ProxyMode::Remux => a.extend(osargs!["-c:v", "copy"]),
-        ProxyMode::Transcode => {
-            if let Some(v) = &p.video {
-                let (w, h) = v.display_size();
-                if w.min(h) > 720 {
-                    a.extend(osargs!["-vf", if w >= h { "scale=-2:720" } else { "scale=720:-2" }]);
-                } else if w % 2 == 1 || h % 2 == 1 {
-                    a.extend(osargs!["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
-                }
-            }
-            // Short GOP: the proxy exists for scrubbing.
-            a.extend(osargs!["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-g", "30"]);
+/// Encoders to try for the live stream, in order: working GPU H.264 encoders (when allowed),
+/// then x264.
+pub fn live_encoders(working_hw: &[String], gpu: bool) -> Vec<String> {
+    let mut v: Vec<String> = if gpu { working_hw.iter().filter(|e| e.starts_with("h264_")).cloned().collect() } else { Vec::new() };
+    v.push("libx264".into());
+    v
+}
+
+fn encoder_args(encoder: &str, gop: u32) -> Vec<OsString> {
+    let mut a = osargs!["-c:v", encoder];
+    match encoder.rsplit('_').next() {
+        Some("nvenc") => a.extend(osargs!["-preset", "p1", "-tune", "ll", "-b:v", "5M"]),
+        Some("amf") => a.extend(osargs!["-usage", "ultralowlatency", "-quality", "speed", "-b:v", "5M"]),
+        Some("qsv") => a.extend(osargs!["-preset", "veryfast", "-b:v", "5M"]),
+        Some("videotoolbox") => a.extend(osargs!["-realtime", "1", "-b:v", "5M"]),
+        _ => a.extend(osargs!["-preset", "ultrafast", "-tune", "zerolatency", "-crf", "26"]),
+    }
+    a.extend(osargs!["-pix_fmt", "yuv420p", "-g", gop.to_string()]);
+    a
+}
+
+/// ffmpeg args streaming fragmented MP4 to stdout from `start` seconds (relative to the
+/// source's start): accurate seek, at most 720p and 60 fps, AAC stereo, timestamps from zero.
+pub fn live_args(p: &Probe, encoder: &str, input: &Path, start: f64) -> Vec<OsString> {
+    let mut a = osargs!["-hide_banner", "-nostdin", "-v", "error"];
+    if start > 0.0005 {
+        a.extend(osargs!["-ss", format!("{start:.3}")]);
+    }
+    a.extend(osargs!["-i", input, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]);
+    let mut vf: Vec<&str> = Vec::new();
+    let mut fps = 30.0_f64;
+    if let Some(v) = &p.video {
+        fps = v.fps.clamp(1.0, 60.0);
+        let (w, h) = v.display_size();
+        if w.min(h) > 720 {
+            vf.push(if w >= h { "scale=-2:720" } else { "scale=720:-2" });
+        } else if w % 2 == 1 || h % 2 == 1 {
+            vf.push("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+        }
+        if v.fps > 60.5 {
+            vf.push("fps=60");
         }
     }
-    if audio_copy && mode == ProxyMode::Remux {
-        a.extend(osargs!["-c:a", "copy"]);
-    } else {
-        a.extend(osargs!["-c:a", "aac", "-b:a", "160k", "-ac", "2"]);
+    if !vf.is_empty() {
+        a.extend(osargs!["-vf", vf.join(",")]);
     }
-    a.extend(osargs!["-movflags", "+faststart", "-f", "mp4", output]);
+    // A keyframe every half second: each one starts a fragment.
+    a.extend(encoder_args(encoder, ((fps / 2.0).round() as u32).max(8)));
+    a.extend(osargs!["-c:a", "aac", "-b:a", "128k", "-ac", "2"]);
+    a.extend(osargs!["-flush_packets", "1", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"]);
     a
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{AudioTrack, VideoInfo};
+    use crate::probe::VideoInfo;
 
-    fn probe(format: &str, vcodec: &str, pix: &str, acodec: Option<&str>, start: f64) -> Probe {
+    fn probe(w: u32, h: u32, fps: f64, rotation: u32) -> Probe {
         Probe {
             duration: 10.0,
-            start_time: start,
-            format: format.into(),
+            start_time: 0.0,
+            format: "matroska,webm".into(),
             size: 1,
             bitrate: None,
-            video: Some(VideoInfo { codec: vcodec.into(), width: 1920, height: 1080, fps: 60.0, pix_fmt: pix.into(), rotation: 0, bitrate: None }),
-            audio: acodec.map(|c| vec![AudioTrack { codec: c.into(), channels: 2, sample_rate: 48000, bitrate: None, title: None }]).unwrap_or_default(),
+            video: Some(VideoInfo { codec: "hevc".into(), width: w, height: h, fps, pix_fmt: "yuv420p10le".into(), rotation, bitrate: None }),
+            audio: vec![],
         }
     }
-    const MP4: &str = "mov,mp4,m4a,3gp,3g2,mj2";
-    const MKV: &str = "matroska,webm";
-
-    #[test]
-    fn playability_rules() {
-        let all = ["windows", "macos", "linux"];
-        for os in all {
-            assert!(direct_playable(&probe(MP4, "h264", "yuv420p", Some("aac"), 0.0), "mp4", os));
-            assert!(!direct_playable(&probe(MP4, "h264", "yuv420p", Some("aac"), 1.4), "mp4", os), "offset start");
-            assert!(!direct_playable(&probe(MP4, "h264", "yuv420p10le", Some("aac"), 0.0), "mp4", os), "10-bit");
-            assert!(!direct_playable(&probe("mpegts", "h264", "yuv420p", Some("aac"), 0.0), "ts", os));
-            assert!(!direct_playable(&probe(MP4, "prores", "yuv422p10le", Some("pcm_s16le"), 0.0), "mov", os));
-        }
-        // OBS MKV: only GStreamer plays Matroska as is.
-        let obs = probe(MKV, "h264", "yuv420p", Some("aac"), 0.0);
-        assert_eq!(all.map(|os| direct_playable(&obs, "mkv", os)), [false, false, true]);
-        let hevc = probe(MP4, "hevc", "yuv420p", Some("aac"), 0.0);
-        assert_eq!(all.map(|os| direct_playable(&hevc, "mp4", os)), [false, true, true]);
-        let webm = probe(MKV, "vp9", "yuv420p", Some("opus"), 0.0);
-        assert_eq!(all.map(|os| direct_playable(&webm, "webm", os)), [true, false, true]);
+    fn words(a: Vec<OsString>) -> String {
+        a.iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
     }
 
     #[test]
-    fn proxy_modes_and_args() {
-        let obs = probe(MKV, "h264", "yuv420p", Some("aac"), 0.0);
-        assert_eq!(proxy_mode(&obs, false), ProxyMode::Remux);
-        assert_eq!(proxy_mode(&obs, true), ProxyMode::Transcode);
-        assert_eq!(proxy_mode(&probe(MKV, "hevc", "yuv420p10le", None, 0.0), false), ProxyMode::Transcode);
-        let w = |a: Vec<OsString>| a.iter().map(|x| x.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+    fn sources_per_os() {
+        use SourceKind::*;
+        assert_eq!(source_order("windows"), [Http, Asset]);
+        assert_eq!(source_order("macos"), [Asset, Http]);
+        assert_eq!(source_order("linux"), [Http]);
+    }
+
+    #[test]
+    fn live_stream_args() {
+        let a = words(live_args(&probe(2560, 1440, 144.0, 0), "libx264", Path::new("/v/a b.mkv"), 12.5));
         assert_eq!(
-            w(proxy_args(&obs, ProxyMode::Remux, Path::new("/v/a b.mkv"), Path::new("/c/p.mp4.part"))),
-            "-hide_banner -nostdin -y -v error -progress pipe:1 -nostats -i /v/a b.mkv -map 0:v:0 -map 0:a:0? -sn -dn -c:v copy -c:a copy -movflags +faststart -f mp4 /c/p.mp4.part"
+            a,
+            "-hide_banner -nostdin -v error -ss 12.500 -i /v/a b.mkv -map 0:v:0 -map 0:a:0? -sn -dn -vf scale=-2:720,fps=60 \
+             -c:v libx264 -preset ultrafast -tune zerolatency -crf 26 -pix_fmt yuv420p -g 30 \
+             -c:a aac -b:a 128k -ac 2 -flush_packets 1 -f mp4 -movflags frag_keyframe+empty_moov+default_base_moof pipe:1"
         );
-        let opus = probe(MKV, "h264", "yuv420p", Some("opus"), 0.0);
-        assert!(w(proxy_args(&opus, ProxyMode::Remux, Path::new("i"), Path::new("o"))).contains("-c:v copy -c:a aac -b:a 160k -ac 2"));
-        let t = w(proxy_args(&probe(MKV, "hevc", "yuv420p10le", None, 0.0), ProxyMode::Transcode, Path::new("i"), Path::new("o")));
-        assert!(t.contains("-vf scale=-2:720 -c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -g 30"), "{t}");
+        // From the start: no -ss. Portrait phone video (rotated): scaled on the short side.
+        let a = words(live_args(&probe(1920, 1080, 29.97, 90), "libx264", Path::new("i"), 0.0));
+        assert!(!a.contains("-ss") && a.contains("-vf scale=720:-2 ") && a.contains("-g 15"), "{a}");
+        // Small odd sizes are only made even; slow sources keep a short GOP.
+        let a = words(live_args(&probe(641, 361, 5.0, 0), "libx264", Path::new("i"), 0.0));
+        assert!(a.contains("-vf scale=trunc(iw/2)*2:trunc(ih/2)*2 ") && a.contains("-g 8"), "{a}");
+        let a = words(live_args(&probe(1920, 1080, 60.0, 0), "h264_nvenc", Path::new("i"), 1.0));
+        assert!(a.contains("-c:v h264_nvenc -preset p1 -tune ll") && !a.contains("libx264"), "{a}");
+    }
+
+    #[test]
+    fn encoder_choice() {
+        let hw = vec!["h264_nvenc".to_string(), "hevc_nvenc".to_string()];
+        assert_eq!(live_encoders(&hw, true), ["h264_nvenc", "libx264"]);
+        assert_eq!(live_encoders(&hw, false), ["libx264"]);
+        assert_eq!(live_encoders(&[], true), ["libx264"]);
     }
 }

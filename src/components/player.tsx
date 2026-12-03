@@ -4,10 +4,12 @@ import { EmptyState } from "@/components/shell";
 import { MIN_SEL, type Selection, Timeline } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Kbd, Spinner } from "@/components/ui/misc";
-import { Progress } from "@/components/ui/progress";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
+import { fileUrl, type OpenInfo, type Probe } from "@/lib/api";
+import { liveHeight, type PlayerStatus } from "@/lib/playback";
 import { formatTime } from "@/lib/time";
+import { usePlayback } from "@/lib/use-playback";
 import { cn } from "@/lib/utils";
 
 export interface PlayerHandle {
@@ -22,12 +24,7 @@ export interface PlayerHandle {
   playSelection(): void;
 }
 
-export type PlayerStatus =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "proxy"; percent: number | null; transcode: boolean }
-  | { kind: "ready" }
-  | { kind: "error"; message: string };
+export type { PlayerStatus };
 
 const VOLUME_KEY = "snip.volume";
 
@@ -43,7 +40,8 @@ function loadVolume(): { volume: number; muted: boolean } {
 
 export function Player({
   ref,
-  src,
+  open,
+  video: info,
   status,
   fps,
   duration,
@@ -52,13 +50,13 @@ export function Player({
   hasMedia,
   onDuration,
   onSel,
-  onVideoError,
+  onStatus,
   onOpen,
-  onCancelProxy,
   onRetry,
 }: {
   ref: Ref<PlayerHandle>;
-  src: string | null;
+  open: OpenInfo | null;
+  video: Probe["video"];
   status: PlayerStatus;
   fps: number;
   duration: number;
@@ -67,12 +65,14 @@ export function Player({
   hasMedia: boolean;
   onDuration: (d: number) => void;
   onSel: (s: Selection) => void;
-  onVideoError: (message: string) => void;
+  onStatus: (s: PlayerStatus) => void;
   onOpen: () => void;
-  onCancelProxy: () => void;
   onRetry: () => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
+  const pb = usePlayback(video, open, { status: onStatus, duration: onDuration });
+  const pbRef = useRef(pb);
+  pbRef.current = pb;
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
   const [{ volume, muted }, setVol] = useState(loadVolume);
@@ -98,12 +98,12 @@ export function Player({
     }
   }, [volume, muted]);
 
-  // New source: reset transport state.
+  // New file: reset transport state.
   useEffect(() => {
     setPlaying(false);
     setTime(0);
     setLoop(false);
-  }, [src]);
+  }, [open]);
 
   // Smooth playhead + selection looping. requestAnimationFrame is far finer than `timeupdate`.
   useEffect(() => {
@@ -113,12 +113,13 @@ export function Player({
       const v = video.current;
       if (v) {
         const s = selRef.current;
-        if (loopRef.current && !v.paused && !scrubbing.current && (v.currentTime >= s.end || v.currentTime < s.start - 0.25)) {
-          v.currentTime = s.start;
+        const at = pbRef.current.position();
+        if (loopRef.current && !v.paused && !scrubbing.current && (at >= s.end || at < s.start - 0.25)) {
+          pbRef.current.seek(s.start, true);
         }
-        if (Math.abs(v.currentTime - last) > 0.001) {
-          last = v.currentTime;
-          setTime(v.currentTime);
+        if (Math.abs(at - last) > 0.001) {
+          last = at;
+          setTime(at);
         }
       }
       raf = requestAnimationFrame(tick);
@@ -132,9 +133,7 @@ export function Player({
       const v = video.current;
       if (!v || !Number.isFinite(t)) return;
       const clamped = Math.min(Math.max(t, 0), duration || v.duration || 0);
-      const fast = (v as HTMLVideoElement & { fastSeek?: (t: number) => void }).fastSeek;
-      if (!final && fast) fast.call(v, clamped);
-      else v.currentTime = clamped;
+      pbRef.current.seek(clamped, final);
       setTime(clamped);
     },
     [duration],
@@ -144,13 +143,14 @@ export function Player({
     const v = video.current;
     if (!v || !hasMedia) return;
     if (v.paused) {
-      if (loopRef.current && (v.currentTime >= selRef.current.end - 0.05 || v.currentTime < selRef.current.start)) v.currentTime = selRef.current.start;
-      else if (v.ended) v.currentTime = 0;
+      const at = pbRef.current.position();
+      if (loopRef.current && (at >= selRef.current.end - 0.05 || at < selRef.current.start)) seek(selRef.current.start);
+      else if (v.ended) seek(0);
       void v.play().catch(() => {});
     } else v.pause();
-  }, [hasMedia]);
+  }, [hasMedia, seek]);
 
-  const now = () => video.current?.currentTime ?? 0;
+  const now = () => pbRef.current.position();
   const frame = 1 / (fps > 0 ? fps : 30);
 
   const actions = useMemo<PlayerHandle>(
@@ -162,7 +162,7 @@ export function Player({
         if (!v) return;
         v.pause();
         // Land inside the target frame so rounding never shows the neighbour.
-        const index = Math.round(v.currentTime / frame) + n;
+        const index = Math.round(now() / frame) + n;
         seek(Math.max(0, index * frame + frame * 0.25));
       },
       // Setting in after out (or out before in) starts a new range from that point.
@@ -188,7 +188,7 @@ export function Player({
         setLoop(on);
         loopRef.current = on;
         if (on) {
-          v.currentTime = selRef.current.start;
+          seek(selRef.current.start);
           void v.play().catch(() => {});
         }
       },
@@ -199,28 +199,29 @@ export function Player({
 
   const ready = status.kind === "ready";
   const length = Math.max(0, sel.end - sel.start);
+  // Live stream: while it restarts at a new time, show the nearest filmstrip frame.
+  const still = pb.pending !== null && frames.length && duration > 0 ? frames[Math.min(frames.length - 1, Math.floor((pb.pending / duration) * frames.length))] : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black">
-        {src && (
-          <video
-            ref={video}
-            src={src}
-            className={cn("size-full object-contain", !ready && "invisible")}
-            preload="auto"
-            playsInline
-            onClick={togglePlay}
-            onLoadedMetadata={(e) => {
-              const v = e.currentTarget;
-              v.volume = volume;
-              v.muted = muted;
-              if (Number.isFinite(v.duration) && v.duration > 0) onDuration(v.duration);
-            }}
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onError={(e) => onVideoError(e.currentTarget.error?.message || "The video could not be played")}
-          />
+        <video
+          ref={video}
+          className={cn("size-full object-contain", !ready && "invisible")}
+          preload="auto"
+          playsInline
+          onClick={togglePlay}
+          onLoadedMetadata={(e) => {
+            const v = e.currentTarget;
+            v.volume = volume;
+            v.muted = muted;
+          }}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+        />
+        {still && <img src={fileUrl(still)} alt="" draggable={false} className="pointer-events-none absolute size-full object-contain" />}
+        {pb.mode === "live" && ready && (
+          <span className="pointer-events-none absolute top-2 left-2 rounded-sm bg-overlay px-1 text-2xs text-fg-muted tabular">Preview transcoded · {liveHeight(info)}p</span>
         )}
         {status.kind === "idle" && (
           <div className="absolute inset-0 bg-panel">
@@ -242,18 +243,6 @@ export function Player({
           </div>
         )}
         {status.kind === "loading" && <Spinner className="absolute size-4 text-white" />}
-        {status.kind === "proxy" && (
-          <div className="absolute flex w-64 flex-col items-center gap-2 text-center">
-            <div className="text-sm text-white">Preparing preview…</div>
-            <Progress value={status.percent} className="bg-white/20" />
-            <div className="text-xs text-white/70">
-              {status.transcode ? "This format needs converting to play here. Exports still use the original." : "Repackaging so it can play here."}
-            </div>
-            <Button size="sm" variant="ghost" className="text-white/70 hover:bg-white/10 hover:text-white" onClick={onCancelProxy}>
-              Cancel
-            </Button>
-          </div>
-        )}
         {status.kind === "error" && (
           <div className="absolute flex max-w-sm flex-col items-center gap-2 px-4 text-center">
             <div className="text-sm text-white">Can't play this file</div>

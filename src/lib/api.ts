@@ -110,15 +110,17 @@ export interface Probe {
   audio: AudioTrack[];
 }
 
-export interface MediaInfo {
+export interface OpenInfo {
   path: string;
   name: string;
   folder: string | null;
-  probe: Probe;
-  src: MediaSrc;
-  proxy: MediaSrc | null;
-  needsProxy: boolean;
+  /** Try in order; empty when the live preview is forced. */
+  sources: MediaSrc[];
   defaultName: string;
+}
+
+export interface MediaInfo extends OpenInfo {
+  probe: Probe;
 }
 
 export interface Summary {
@@ -175,7 +177,7 @@ export function isVideo(path: string) {
   return VIDEO_EXTS.includes(ext);
 }
 
-/** One code path for media URLs: asset protocol (Windows/macOS) or the loopback server (Linux). */
+/** One code path for media URLs: the asset protocol or the loopback server. */
 export function srcUrl(m: MediaSrc) {
   return m.kind === "asset" ? convertFileSrc(m.value) : m.value;
 }
@@ -202,9 +204,9 @@ export const api = {
   cancelInstall: () => invoke<void>("cancel_install"),
   listFolder: (dir: string) => invoke<ClipEntry[]>("list_folder", { dir }),
   clipEntry: (path: string) => invoke<ClipEntry>("clip_entry", { path }),
-  openMedia: (path: string) => invoke<MediaInfo>("open_media", { path }),
-  makeProxy: (path: string, transcode: boolean) => invoke<MediaSrc>("make_proxy", { path, transcode }),
-  cancelProxy: () => invoke<void>("cancel_proxy"),
+  openMedia: (path: string) => invoke<OpenInfo>("open_media", { path }),
+  probeMedia: (path: string) => invoke<Probe>("probe_media", { path }),
+  liveSource: (path: string) => invoke<string>("live_source", { path }),
   filmstrip: (path: string, duration: number, count: number) => invoke<(string | null)[]>("filmstrip", { path, duration, count }),
   planExport: (path: string, options: ExportOptions) => invoke<PlanPreview>("plan_export", { path, options }),
   startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),

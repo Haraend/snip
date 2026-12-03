@@ -2,7 +2,6 @@ mod clip;
 mod export;
 mod fetch;
 mod library;
-#[cfg(target_os = "linux")]
 mod media;
 mod plan;
 mod preview;
@@ -71,15 +70,15 @@ struct AppState {
     caps: Mutex<Caps>,
     probes: Mutex<HashMap<PathBuf, (FileStamp, Probe)>>,
     pending_open: Mutex<Vec<String>>,
+    /// When a file was last opened; background thumbnail work waits until playback has started.
+    last_open: Mutex<Option<Instant>>,
     /// Bumped when the clip list changes folder; stale thumbnail work stops.
     list_gen: Arc<AtomicU64>,
     strip_gen: Arc<AtomicU64>,
     thumbs: Arc<Semaphore>,
     strips: Arc<Semaphore>,
     exports: Mutex<HashMap<String, watch::Sender<bool>>>,
-    proxy_cancel: Mutex<Option<watch::Sender<bool>>>,
     install_cancel: Mutex<Option<Arc<AtomicBool>>>,
-    #[cfg(target_os = "linux")]
     media: tokio::sync::OnceCell<media::MediaServer>,
 }
 
@@ -89,6 +88,18 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn ffmpeg_tools(state: &AppState) -> Res<Tools> {
     lock(&state.tools).clone().ok_or_else(|| AppError::Message("ffmpeg is not available".into()))
+}
+
+/// The detected tools, detecting them now when `tools_status` has not finished yet, so opening a
+/// file never waits for the full status check (GPU test encodes).
+async fn tools_ready(state: &AppState) -> Res<Tools> {
+    if let Some(t) = lock(&state.tools).clone() {
+        return Ok(t);
+    }
+    let custom = lock(&state.settings).ffmpeg_path.clone();
+    let t = tools::detect(custom.as_deref().map(Path::new), &tools::managed_dir(&state.data_dir)).await?;
+    lock(&state.tools).get_or_insert(t.clone());
+    Ok(t)
 }
 
 fn path_string(p: &Path) -> String {
@@ -345,6 +356,10 @@ async fn list_folder(app: AppHandle, state: State<'_, AppState>, dir: String) ->
         for s in missing {
             let (app, t, cache, sem, gen) = (app.clone(), t.clone(), cache.clone(), state.thumbs.clone(), state.list_gen.clone());
             tauri::async_runtime::spawn(async move {
+                // Not while a file is starting to play.
+                while app.try_state::<AppState>().is_some_and(|s| lock(&s.last_open).is_some_and(|t| t.elapsed() < Duration::from_millis(1500))) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
                 let Ok(_permit) = sem.acquire().await else { return };
                 if gen.load(Ordering::SeqCst) != generation {
                     return;
@@ -372,128 +387,84 @@ async fn clip_entry(state: State<'_, AppState>, path: String) -> Res<ClipEntry> 
 #[serde(rename_all = "camelCase")]
 struct MediaSrc {
     /// "asset": `value` is a path for `convertFileSrc`; "http": `value` is a URL.
-    kind: &'static str,
+    kind: preview::SourceKind,
     value: String,
 }
 
-async fn media_src(app: &AppHandle, state: &AppState, path: &Path) -> Res<MediaSrc> {
-    #[cfg(target_os = "linux")]
-    if std::env::var("SNIP_MEDIA").as_deref() != Ok("asset") {
-        let server = state.media.get_or_try_init(media::MediaServer::start).await.map_err(|e| format!("Media server: {e}"))?;
-        return Ok(MediaSrc { kind: "http", value: server.url_for(path) });
+async fn media_server(state: &AppState) -> Res<&media::MediaServer> {
+    state.media.get_or_try_init(media::MediaServer::start).await.map_err(|e| AppError::Message(format!("Media server: {e}")))
+}
+
+/// Where the webview can try `path`, best first. A source that cannot be set up is skipped.
+async fn media_sources(app: &AppHandle, state: &AppState, path: &Path) -> Vec<MediaSrc> {
+    let mut out = Vec::new();
+    for kind in preview::source_order(std::env::consts::OS) {
+        match kind {
+            preview::SourceKind::Http => {
+                if let Ok(server) = media_server(state).await {
+                    out.push(MediaSrc { kind: *kind, value: server.url_for(path) });
+                }
+            }
+            preview::SourceKind::Asset => {
+                if app.asset_protocol_scope().allow_file(path).is_ok() {
+                    out.push(MediaSrc { kind: *kind, value: path_string(path) });
+                }
+            }
+        }
     }
-    let _ = state;
-    app.asset_protocol_scope().allow_file(path).map_err(|e| e.to_string())?;
-    Ok(MediaSrc { kind: "asset", value: path_string(path) })
+    out
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MediaInfo {
+struct OpenInfo {
     path: String,
     name: String,
     folder: Option<String>,
-    probe: Probe,
-    src: MediaSrc,
-    /// Play this instead of `src` (an existing proxy, or one is needed).
-    proxy: Option<MediaSrc>,
-    needs_proxy: bool,
+    /// Try these in order. Empty when the live preview is forced (`SNIP_PREVIEW=live`).
+    sources: Vec<MediaSrc>,
     default_name: String,
 }
 
-fn proxy_path(cache: &Cache, s: &FileStamp) -> PathBuf {
-    cache.proxies_dir().join(format!("{}.mp4", library::cache_key(s)))
-}
-
+/// Everything needed to start playing, without probing: this must return at once.
 #[tauri::command]
-async fn open_media(app: AppHandle, state: State<'_, AppState>, path: String) -> Res<MediaInfo> {
+async fn open_media(app: AppHandle, state: State<'_, AppState>, path: String) -> Res<OpenInfo> {
     let p = PathBuf::from(&path);
-    let stamp = library::stamp(&p).map_err(|e| format!("Cannot open {path}: {e}"))?;
-    let probe = probe_for(&state, &p).await?;
-    if probe.video.is_none() {
-        return Err("This file has no video".into());
-    }
-    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let needs_proxy = !preview::direct_playable(&probe, ext, std::env::consts::OS);
-    let existing = proxy_path(&state.cache, &stamp);
-    let proxy = if existing.is_file() { Some(media_src(&app, &state, &existing).await?) } else { None };
-    Ok(MediaInfo {
+    std::fs::metadata(&p).map_err(|e| format!("Cannot open {path}: {e}"))?;
+    *lock(&state.last_open) = Some(Instant::now());
+    let sources = if std::env::var("SNIP_PREVIEW").as_deref() == Ok("live") { Vec::new() } else { media_sources(&app, &state, &p).await };
+    Ok(OpenInfo {
         name: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         folder: p.parent().map(path_string),
-        src: media_src(&app, &state, &p).await?,
         default_name: plan::default_stem(&p),
         path,
-        probe,
-        proxy,
-        needs_proxy,
+        sources,
     })
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct ProxyProgress {
-    path: String,
-    percent: Option<f64>,
+/// The file's media facts (export planning, duration, fps, the live preview).
+#[tauri::command]
+async fn probe_media(state: State<'_, AppState>, path: String) -> Res<Probe> {
+    let probe = probe_for(&state, Path::new(&path)).await?;
+    if probe.video.is_none() {
+        return Err("This file has no video".into());
+    }
+    Ok(probe)
 }
 
-/// Make (or reuse) a playable MP4 for `path`. Remux for H.264, else a 720p transcode;
-/// `transcode` forces the latter (used when a remuxed proxy still did not play).
+/// Base URL of the live preview stream for `path` (the player appends `?t=<seconds>`).
 #[tauri::command]
-async fn make_proxy(app: AppHandle, state: State<'_, AppState>, path: String, transcode: bool) -> Res<MediaSrc> {
-    let t = ffmpeg_tools(&state)?;
-    let p = PathBuf::from(&path);
-    let stamp = library::stamp(&p)?;
-    let out = proxy_path(&state.cache, &stamp);
-    if out.is_file() && !transcode {
-        return media_src(&app, &state, &out).await;
+async fn live_source(state: State<'_, AppState>, path: String) -> Res<String> {
+    let input = PathBuf::from(&path);
+    let t = tools_ready(&state).await?;
+    let probe = probe_for(&state, &input).await?;
+    if probe.video.is_none() {
+        return Err("This file has no video".into());
     }
-    let probe = probe_for(&state, &p).await?;
-    let (tx, mut rx) = watch::channel(false);
-    if let Some(old) = lock(&state.proxy_cancel).replace(tx) {
-        let _ = old.send(true);
-    }
-    std::fs::create_dir_all(state.cache.proxies_dir())?;
-    let part = out.with_extension("mp4.part");
-    let modes = if transcode { vec![preview::ProxyMode::Transcode] } else { vec![preview::proxy_mode(&probe, false), preview::ProxyMode::Transcode] };
-    let mut last_err = String::new();
-    let duration = probe.duration;
-    for mode in modes.into_iter().fold(Vec::new(), |mut v, m| {
-        if !v.contains(&m) {
-            v.push(m);
-        }
-        v
-    }) {
-        let args = preview::proxy_args(&probe, mode, &p, &part);
-        let (a2, path2) = (app.clone(), path.clone());
-        let r = proc::run_ffmpeg(&t.ffmpeg, &args, &state.cache.root, &mut rx, &mut |tick| {
-            let percent = (duration > 0.0).then(|| (tick.out_time / duration).clamp(0.0, 1.0));
-            let _ = a2.emit("proxy-progress", ProxyProgress { path: path2.clone(), percent });
-        })
-        .await;
-        match r {
-            Ok(()) => {
-                std::fs::rename(&part, &out)?;
-                library::trim_dir(&state.cache.proxies_dir(), 8_000_000_000, Some(&out));
-                return media_src(&app, &state, &out).await;
-            }
-            Err(RunError::Cancelled) => {
-                let _ = std::fs::remove_file(&part);
-                return Err("Cancelled".into());
-            }
-            Err(RunError::Failed { message, .. }) => {
-                let _ = std::fs::remove_file(&part);
-                last_err = message;
-            }
-        }
-    }
-    Err(format!("Could not prepare a preview: {last_err}").into())
-}
-
-#[tauri::command]
-fn cancel_proxy(state: State<'_, AppState>) {
-    if let Some(tx) = lock(&state.proxy_cancel).take() {
-        let _ = tx.send(true);
-    }
+    let gpu = lock(&state.settings).gpu;
+    let hw = lock(&state.caps).hw.clone();
+    let server = media_server(&state).await?;
+    Ok(server.live_url(media::LiveSource { ffmpeg: t.ffmpeg, input, probe, encoders: preview::live_encoders(&hw, gpu) }))
 }
 
 #[derive(Serialize, Clone)]
@@ -520,10 +491,13 @@ async fn filmstrip(app: AppHandle, state: State<'_, AppState>, path: String, dur
         std::fs::create_dir_all(dir)?;
     }
     let times = library::strip_times(duration, count);
-    for (i, (frame, t_at)) in frames.into_iter().zip(times).enumerate() {
+    let mut slots: Vec<Option<(PathBuf, f64)>> = frames.into_iter().zip(times).map(Some).collect();
+    // Coarse first, so a long file's strip fills evenly instead of left to right.
+    for i in library::strip_order(count) {
         if have[i].is_some() {
             continue;
         }
+        let Some((frame, t_at)) = slots[i].take() else { continue };
         let (app, ffmpeg, p, sem, gen, path) = (app.clone(), t.ffmpeg.clone(), p.clone(), state.strips.clone(), state.strip_gen.clone(), path.clone());
         tauri::async_runtime::spawn(async move {
             let Ok(_permit) = sem.acquire().await else { return };
@@ -556,7 +530,7 @@ async fn probe_for(state: &AppState, path: &Path) -> Res<Probe> {
             return Ok(p.clone());
         }
     }
-    let t = ffmpeg_tools(state)?;
+    let t = tools_ready(state).await?;
     let p = probe::probe(&t.ffprobe, path).await?;
     let mut cache = lock(&state.probes);
     if cache.len() > 64 {
@@ -711,6 +685,7 @@ pub fn run() {
             let cache = Cache { root: app.path().app_cache_dir()? };
             std::fs::create_dir_all(&cache.root)?;
             let _ = std::fs::remove_dir_all(cache.work_dir());
+            let _ = std::fs::remove_dir_all(cache.root.join("proxies"));
             let _ = app.asset_protocol_scope().allow_directory(&cache.root, true);
             let prune = cache.clone();
             std::thread::spawn(move || prune.prune(Duration::from_secs(60 * 60 * 24 * 60)));
@@ -725,14 +700,13 @@ pub fn run() {
                 caps: Mutex::new(Caps::default()),
                 probes: Mutex::new(HashMap::new()),
                 pending_open: Mutex::new(initial.iter().map(|p| path_string(p)).collect()),
+                last_open: Mutex::new(None),
                 list_gen: Arc::default(),
                 strip_gen: Arc::default(),
                 thumbs: Arc::new(Semaphore::new((cpus / 2).clamp(2, 4))),
                 strips: Arc::new(Semaphore::new((cpus / 2).clamp(2, 6))),
                 exports: Mutex::new(HashMap::new()),
-                proxy_cancel: Mutex::new(None),
                 install_cancel: Mutex::new(None),
-                #[cfg(target_os = "linux")]
                 media: tokio::sync::OnceCell::new(),
             });
             Ok(())
@@ -747,8 +721,8 @@ pub fn run() {
             list_folder,
             clip_entry,
             open_media,
-            make_proxy,
-            cancel_proxy,
+            probe_media,
+            live_source,
             filmstrip,
             plan_export,
             start_export,

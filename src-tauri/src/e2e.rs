@@ -9,7 +9,7 @@ use crate::plan::{AudioSel, Caps, ExportOptions, Format, Goal, Level, Pick};
 use crate::probe::{self, Probe};
 use crate::proc::{self, RunError};
 use crate::tools::{self, Tools};
-use crate::{library, preview};
+use crate::library;
 
 struct Fixture {
     dir: PathBuf,
@@ -17,7 +17,7 @@ struct Fixture {
     clip: PathBuf,
     /// OBS-style: H.264 + two audio tracks in MKV.
     two: PathBuf,
-    /// HEVC in MKV (needs a transcoded proxy on Windows).
+    /// HEVC in MKV.
     hevc: PathBuf,
     /// Red for 2 s then blue for 2 s, starting at timestamp ~3 s.
     offset: PathBuf,
@@ -198,56 +198,148 @@ async fn two_audio_tracks_mix_pick_and_copy() {
     assert_eq!((p.video.unwrap().codec.as_str(), p.audio.len(), p.audio[0].codec.as_str()), ("h264", 1, "aac"));
 }
 
-async fn make_proxy(t: &Tools, input: &Path, force: bool) -> (PathBuf, Probe) {
-    let p = probe::probe(&t.ffprobe, input).await.unwrap();
-    let out = input.with_extension(if force { "proxy-t.mp4" } else { "proxy.mp4" });
-    let args = preview::proxy_args(&p, preview::proxy_mode(&p, force), input, &out);
-    let (_tx, mut rx) = watch::channel(false);
-    proc::run_ffmpeg(&t.ffmpeg, &args, input.parent().unwrap(), &mut rx, &mut |_| {}).await.unwrap();
-    let pp = probe::probe(&t.ffprobe, &out).await.unwrap();
-    (out, pp)
+/// Register `input` for live streaming; returns the server and the `/token/live/id` path.
+async fn live_server(t: &Tools, input: &Path, encoders: &[&str]) -> (crate::media::MediaServer, u16, String) {
+    let server = crate::media::MediaServer::start().await.unwrap();
+    let probe = probe::probe(&t.ffprobe, input).await.unwrap();
+    let url = server.live_url(crate::media::LiveSource { ffmpeg: t.ffmpeg.clone(), input: input.to_path_buf(), probe, encoders: encoders.iter().map(|e| e.to_string()).collect() });
+    let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+    let (port, path) = rest.split_once('/').unwrap();
+    (server, port.parse().unwrap(), format!("/{path}"))
+}
+
+async fn open_stream(port: u16, path: &str) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nRange: bytes=0-\r\n\r\n").as_bytes()).await.unwrap();
+    s
+}
+
+/// The whole live response body for `?t=start`, saved to `out`.
+async fn fetch_live(port: u16, path: &str, start: f64, out: &Path) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut s = open_stream(port, &format!("{path}?t={start}")).await;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("Content-Type: video/mp4") && !head.contains("Content-Length"), "{head}");
+    std::fs::write(out, &buf[split..]).unwrap();
+    buf[split..].to_vec()
 }
 
 #[tokio::test]
-async fn proxies_remux_h264_and_transcode_hevc() {
+async fn live_stream_is_playable_fragmented_mp4_for_any_source() {
     let Some((t, _, f)) = setup().await else { return };
-    let src = probe::probe(&t.ffprobe, &f.two).await.unwrap();
-    assert!(!preview::direct_playable(&src, "mkv", "windows"));
-    let (_, pp) = make_proxy(&t, &f.two, false).await;
-    assert!(pp.is_format("mp4"));
-    assert_eq!((pp.video.as_ref().unwrap().codec.as_str(), pp.audio.len()), ("h264", 1));
-    assert!((pp.duration - 6.0).abs() < 0.1);
-    assert!(preview::direct_playable(&pp, "mp4", "windows"));
-
-    let hevc = probe::probe(&t.ffprobe, &f.hevc).await.unwrap();
-    assert_eq!(preview::proxy_mode(&hevc, false), preview::ProxyMode::Transcode);
-    let (_, pp) = make_proxy(&t, &f.hevc, false).await;
-    assert_eq!(pp.video.unwrap().codec, "h264");
-    assert!(pp.audio.is_empty());
+    for (input, vcodec_in, audio) in [(&f.two, "h264", 1), (&f.hevc, "hevc", 0), (&f.clip, "h264", 1)] {
+        let (_server, port, path) = live_server(&t, input, &["libx264"]).await;
+        let out = f.dir.join(format!("live-{}.mp4", input.file_stem().unwrap().to_string_lossy().replace(' ', "_")));
+        let body = fetch_live(port, &path, 0.0, &out).await;
+        // Fragmented: ftyp, then an (empty) moov before any media data.
+        assert_eq!(&body[4..8], b"ftyp");
+        assert!(body.windows(4).any(|w| w == b"moof"), "no fragments");
+        let p = probe::probe(&t.ffprobe, &out).await.unwrap();
+        let v = p.video.unwrap();
+        assert_eq!(v.codec, "h264", "{vcodec_in} source");
+        assert!(v.height <= 720 && v.fps <= 60.5 && v.pix_fmt == "yuv420p", "{v:?}");
+        assert_eq!(p.audio.len(), audio);
+        assert!(p.start_time.abs() < 0.1, "stream starts at {}", p.start_time);
+    }
 }
 
 #[tokio::test]
-async fn offset_start_proxy_and_export_line_up() {
+async fn live_stream_from_an_offset_lines_up_with_export() {
     let Some((t, caps, f)) = setup().await else { return };
     let src = probe::probe(&t.ffprobe, &f.offset).await.unwrap();
     assert!(src.start_time > 2.5, "start {}", src.start_time);
-    assert!(!preview::direct_playable(&src, "mp4", "linux"));
-    let (proxy, pp) = make_proxy(&t, &f.offset, false).await;
-    assert!(pp.start_time.abs() < 0.05, "proxy start {}", pp.start_time);
-    assert!((pp.duration - 4.0).abs() < 0.1);
-    let red = first_pixel(&t.ffmpeg, &proxy);
-    assert!(red[0] > 200 && red[2] < 60, "{red:?}");
-    // Proxy time 2.2 s is blue; an export from 2.2 s of the original starts blue too.
-    let (out, p, _) = export(&t, &caps, &f.offset, opts(2.2, 3.0, Goal::Quality { level: Level::High }, Format::Mp4H264), "offset").await.unwrap();
-    assert!((p.duration - 0.8).abs() < 0.1, "{}", p.duration);
+    let (_server, port, path) = live_server(&t, &f.offset, &["libx264"]).await;
+    // Red for 2 s, then blue: a stream from 0 / 1.8 s starts red, from 2.2 s blue.
+    for (start, red) in [(0.0, true), (1.8, true), (2.2, false)] {
+        let out = f.dir.join(format!("offset-live-{start}.mp4"));
+        fetch_live(port, &path, start, &out).await;
+        let px = first_pixel(&t.ffmpeg, &out);
+        let ok = if red { px[0] > 200 && px[2] < 60 } else { px[2] > 200 && px[0] < 60 };
+        assert!(ok, "stream from {start}: {px:?}");
+        let p = probe::probe(&t.ffprobe, &out).await.unwrap();
+        assert!((p.duration - (4.0 - start)).abs() < 0.2, "from {start}: {}", p.duration);
+    }
+    // An export from the same time shows the same colour.
+    let (out, _, _) = export(&t, &caps, &f.offset, opts(2.2, 3.0, Goal::Quality { level: Level::High }, Format::Mp4H264), "offset").await.unwrap();
     let px = first_pixel(&t.ffmpeg, &out.output);
     assert!(px[2] > 200 && px[0] < 60, "expected blue, got {px:?}");
-    // ...and 1.8 s is still red.
     let (out, _, _) = export(&t, &caps, &f.offset, opts(1.8, 2.0, Goal::Quality { level: Level::High }, Format::Mp4H264), "offset-red").await.unwrap();
     let px = first_pixel(&t.ffmpeg, &out.output);
     assert!(px[0] > 200 && px[2] < 60, "expected red, got {px:?}");
 }
 
+#[cfg(target_os = "linux")]
+fn ffmpeg_processes_for(marker: &str) -> usize {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
+        .filter(|c| String::from_utf8_lossy(c).contains(marker))
+        .count()
+}
+
+async fn until(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn live_stream_kills_ffmpeg_on_disconnect_and_when_replaced() {
+    use tokio::io::AsyncReadExt;
+    let Some((t, _, f)) = setup().await else { return };
+    // ~8 minutes by looping the clip without re-encoding: ffmpeg cannot finish before we leave.
+    let long = f.dir.join("long loop.mp4");
+    let ok = std::process::Command::new(&t.ffmpeg)
+        .args(["-hide_banner", "-v", "error", "-nostdin", "-y", "-stream_loop", "40", "-i"])
+        .arg(&f.clip)
+        .args(["-c", "copy"])
+        .arg(&long)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok);
+    let (server, port, path) = live_server(&t, &long, &["libx264"]).await;
+    #[cfg(target_os = "linux")]
+    let marker = long.to_string_lossy().into_owned();
+
+    let mut a = open_stream(port, &format!("{path}?t=0")).await;
+    let mut first = vec![0u8; 4096];
+    a.read_exact(&mut first).await.unwrap();
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    assert_eq!(server.live_active(), 1);
+    #[cfg(target_os = "linux")]
+    assert!(ffmpeg_processes_for(&marker) >= 1);
+
+    // A newer stream replaces it: the old connection is closed, one ffmpeg remains.
+    let mut b = open_stream(port, &format!("{path}?t=5")).await;
+    b.read_exact(&mut first).await.unwrap();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let mut chunk = vec![0u8; 1 << 20];
+            match a.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "replaced stream stayed open");
+    assert!(until(|| server.live_active() == 1).await, "active {}", server.live_active());
+
+    // Disconnect: no ffmpeg is left, even though the client never read the rest.
+    drop(b);
+    assert!(until(|| server.live_active() == 0).await, "ffmpeg still running after disconnect");
+    #[cfg(target_os = "linux")]
+    assert!(until(|| ffmpeg_processes_for(&marker) == 0).await, "orphan ffmpeg process");
+}
 #[tokio::test]
 async fn cancel_removes_partial_output_and_logs() {
     let Some((t, caps, f)) = setup().await else { return };

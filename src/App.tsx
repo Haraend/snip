@@ -13,11 +13,11 @@ import { AppShell, PageHeader, Sidebar, SidebarFooter, SidebarHeader, SidebarIte
 import { ShortcutsDialog } from "@/components/shortcuts";
 import type { Selection } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
-import { Badge, Kbd } from "@/components/ui/misc";
+import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
-  type AppInfo, api, baseName, type ClipEntry, errorText, type ExportPrefs, isVideo, type MediaInfo, type MediaSrc, type Outcome,
-  type Settings, srcUrl, type ToolsStatus, VIDEO_EXTS,
+  type AppInfo, api, baseName, type ClipEntry, errorText, type ExportPrefs, isVideo, type MediaInfo, type OpenInfo, type Outcome,
+  type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -54,10 +54,9 @@ export default function App() {
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [listOpen, setListOpen] = useState(() => localStorage.getItem(LIST_KEY) !== "closed");
-  const [media, setMedia] = useState<MediaInfo | null>(null);
+  const [opened, setOpened] = useState<OpenInfo | null>(null);
+  const [probe, setProbe] = useState<Probe | null>(null);
   const [lastPath, setLastPath] = useState<string | null>(null);
-  const [src, setSrc] = useState<string | null>(null);
-  const [proxied, setProxied] = useState<0 | 1 | 2>(0);
   const [status, setStatus] = useState<PlayerStatus>({ kind: "idle" });
   const [duration, setDuration] = useState(0);
   const [sel, setSel] = useState<Selection>({ start: 0, end: 0 });
@@ -67,8 +66,10 @@ export default function App() {
   const [shortcuts, setShortcuts] = useState(false);
   const player = useRef<PlayerHandle>(null);
   const exporter = useRef<ExportHandle>(null);
-  const mediaRef = useRef(media);
-  mediaRef.current = media;
+  const mediaRef = useRef(opened);
+  mediaRef.current = opened;
+  // Export needs the probe; playback does not.
+  const media = useMemo<MediaInfo | null>(() => (opened && probe ? { ...opened, probe } : null), [opened, probe]);
   const width = useWindowWidth();
   const narrow = width < NARROW;
   const ready = !!tools?.ok;
@@ -131,35 +132,8 @@ export default function App() {
 
   // ---------- opening media ----------
 
-  const playSource = useCallback((m: MediaSrc, stage: 0 | 1 | 2) => {
-    setSrc(srcUrl(m));
-    setProxied(stage);
-    setStatus({ kind: "loading" });
-  }, []);
-
-  const makeProxy = useCallback(
-    async (m: MediaInfo, transcode: boolean) => {
-      const willTranscode = transcode || m.probe.video?.codec !== "h264";
-      setSrc(null);
-      setStatus({ kind: "proxy", percent: null, transcode: willTranscode });
-      try {
-        const p = await api.makeProxy(m.path, transcode);
-        if (mediaRef.current?.path === m.path) playSource(p, transcode ? 2 : 1);
-      } catch (e) {
-        if (mediaRef.current?.path !== m.path) return;
-        const msg = errorText(e);
-        setStatus(msg === "Cancelled" ? { kind: "error", message: "Preview cancelled" } : { kind: "error", message: msg });
-      }
-    },
-    [playSource],
-  );
-
   useEffect(() => {
-    const un = listen<{ path: string; percent: number | null }>("proxy-progress", ({ payload }) => {
-      if (payload.path !== mediaRef.current?.path) return;
-      setStatus((s) => (s.kind === "proxy" ? { ...s, percent: payload.percent } : s));
-    });
-    const un2 = listen<{ path: string; index: number; file: string }>("filmstrip", ({ payload }) => {
+    const un = listen<{ path: string; index: number; file: string }>("filmstrip", ({ payload }) => {
       if (payload.path !== mediaRef.current?.path) return;
       setFrames((f) => {
         const next = f.slice();
@@ -169,62 +143,69 @@ export default function App() {
     });
     return () => {
       void un.then((f) => f());
-      void un2.then((f) => f());
     };
   }, []);
 
+  // Playback starts as soon as the sources are known. Probe, folder list and filmstrip follow.
   const openFile = useCallback(
     async (path: string) => {
       setView("player");
       setLastPath(path);
-      setSrc(null);
       setFrames([]);
+      setProbe(null);
+      setDuration(0);
+      setSel({ start: 0, end: 0 });
       setStatus({ kind: "loading" });
-      let m: MediaInfo;
+      let o: OpenInfo;
       try {
-        m = await api.openMedia(path);
+        o = await api.openMedia(path);
       } catch (e) {
-        setMedia(null);
+        setOpened(null);
+        mediaRef.current = null;
         setStatus({ kind: "error", message: errorText(e) });
         return;
       }
-      setMedia(m);
-      mediaRef.current = m;
-      const d = m.probe.duration;
-      setDuration(d);
-      setSel({ start: 0, end: d });
-      if (m.folder && m.folder !== dir) {
-        const known = info && (info.folders.includes(m.folder) || info.exportDir === m.folder);
-        if (!known) setTransientDir(m.folder);
-        void loadList(m.folder);
-      }
+      mediaRef.current = o;
+      setOpened(o);
       if (narrow) setListOpen(false);
-      if (m.proxy) playSource(m.proxy, 1);
-      else if (m.needsProxy) void makeProxy(m, false);
-      else playSource(m.src, 0);
       api
-        .filmstrip(m.path, d, STRIP_FRAMES)
-        .then((have) => {
-          if (mediaRef.current?.path === m.path) setFrames((f) => have.map((h, i) => h ?? f[i] ?? null));
+        .probeMedia(path)
+        .then((p) => {
+          if (mediaRef.current !== o) return;
+          setProbe(p);
+          // The element's own duration wins when it is already known.
+          setDuration((old) => {
+            if (old > 0) return old;
+            setSel({ start: 0, end: p.duration });
+            return p.duration;
+          });
         })
-        .catch(() => {});
+        .catch((e) => {
+          if (mediaRef.current === o) setStatus({ kind: "error", message: errorText(e) });
+        });
+      if (o.folder && o.folder !== dir) {
+        const known = info && (info.folders.includes(o.folder) || info.exportDir === o.folder);
+        if (!known) setTransientDir(o.folder);
+        void loadList(o.folder);
+      }
     },
-    [dir, info, loadList, makeProxy, narrow, playSource],
+    [dir, info, loadList, narrow],
   );
 
-  const onVideoError = useCallback(
-    (message: string) => {
-      const m = mediaRef.current;
-      if (!m) return;
-      if (proxied === 0) void makeProxy(m, false);
-      else if (proxied === 1) void makeProxy(m, true);
-      else setStatus({ kind: "error", message });
-    },
-    [proxied, makeProxy],
-  );
+  // The filmstrip starts after the first frame is up, so it never competes with it.
+  const stripFor = useRef<OpenInfo | null>(null);
+  useEffect(() => {
+    if (!opened || status.kind !== "ready" || duration <= 0 || stripFor.current === opened) return;
+    stripFor.current = opened;
+    api
+      .filmstrip(opened.path, duration, STRIP_FRAMES)
+      .then((have) => {
+        if (mediaRef.current === opened) setFrames((f) => have.map((h, i) => h ?? f[i] ?? null));
+      })
+      .catch(() => {});
+  }, [opened, status.kind, duration]);
 
   const onDuration = useCallback((d: number) => {
-    setStatus({ kind: "ready" });
     setDuration((old) => {
       // Keep a full-length selection full-length when the element knows the duration better.
       setSel((s) => (Math.abs(s.end - old) < 0.01 || s.end > d ? { start: Math.min(s.start, d), end: d } : s));
@@ -260,7 +241,6 @@ export default function App() {
   const openRef = useRef(openFile);
   openRef.current = openFile;
   useEffect(() => {
-    if (!ready) return;
     const take = () =>
       api.takePendingOpen().then((paths) => {
         const last = paths.filter(isVideo).pop() ?? paths.pop();
@@ -271,7 +251,7 @@ export default function App() {
     return () => {
       void un.then((f) => f());
     };
-  }, [ready]);
+  }, []);
 
   // Drag a file onto the window.
   useEffect(() => {
@@ -375,7 +355,6 @@ export default function App() {
     }
   };
 
-  const probe = media?.probe;
   const headerMeta = useMemo(() => {
     if (!probe) return null;
     const v = probe.video;
@@ -431,7 +410,7 @@ export default function App() {
         </Sidebar>
       }
     >
-      {!ready ? (
+      {!ready && !checking ? (
         <FfmpegSetup
           status={tools}
           checking={checking}
@@ -455,7 +434,7 @@ export default function App() {
               entries={entries}
               loading={listLoading}
               error={listError}
-              activePath={media?.path ?? null}
+              activePath={opened?.path ?? null}
               canTrash={dir === exportDir}
               onOpen={(e) => void openFile(e.path)}
               onRefresh={() => void loadList(dir)}
@@ -474,8 +453,8 @@ export default function App() {
                       </Button>
                     </Tooltip>
                   )}
-                  <span className="truncate" title={media?.path}>
-                    {media?.name ?? "No clip open"}
+                  <span className="truncate" title={opened?.path}>
+                    {opened?.name ?? "No clip open"}
                   </span>
                 </span>
               }
@@ -483,11 +462,6 @@ export default function App() {
                 headerMeta && (
                   <span className="flex items-center gap-2 tabular">
                     <span className="truncate">{headerMeta}</span>
-                    {proxied > 0 && (
-                      <Tooltip label="Playing a converted copy; exports read the original file">
-                        <Badge>Preview copy</Badge>
-                      </Tooltip>
-                    )}
                   </span>
                 )
               }
@@ -509,18 +483,18 @@ export default function App() {
             />
             <Player
               ref={player}
-              src={src}
+              open={opened}
+              video={probe?.video ?? null}
               status={status}
               fps={probe?.video?.fps ?? 30}
               duration={duration}
               sel={sel}
               frames={frames}
-              hasMedia={!!media}
+              hasMedia={!!opened}
               onDuration={onDuration}
               onSel={setSel}
-              onVideoError={onVideoError}
+              onStatus={setStatus}
               onOpen={() => void pickFile()}
-              onCancelProxy={() => void api.cancelProxy()}
               onRetry={() => lastPath && void openFile(lastPath)}
             />
             <ExportBar

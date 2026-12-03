@@ -119,9 +119,6 @@ impl Cache {
     pub fn strips_dir(&self) -> PathBuf {
         self.root.join("strips")
     }
-    pub fn proxies_dir(&self) -> PathBuf {
-        self.root.join("proxies")
-    }
     pub fn work_dir(&self) -> PathBuf {
         self.root.join("work")
     }
@@ -171,31 +168,6 @@ impl Cache {
     }
 }
 
-/// Keep at most `max_bytes` of files in `dir`, deleting the least recently modified first.
-pub fn trim_dir(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(SystemTime, u64, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            m.is_file().then(|| (m.modified().unwrap_or(UNIX_EPOCH), m.len(), e.path()))
-        })
-        .collect();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    files.sort_by_key(|f| f.0);
-    for (_, len, path) in files {
-        if total <= max_bytes {
-            break;
-        }
-        if Some(path.as_path()) == keep {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total -= len;
-        }
-    }
-}
-
 /// Where in the clip the list thumbnail is taken.
 pub fn thumb_time(duration: f64) -> f64 {
     if duration <= 0.0 {
@@ -230,6 +202,14 @@ pub fn frame_args(input: &Path, t: f64, width: u32, height: u32, output: &Path, 
 }
 
 /// Evenly spaced filmstrip times (centre of each slot).
+/// Order to make filmstrip frames in: coarse first (0, 1/2, 1/4, 3/4, ...) so the strip fills evenly.
+pub fn strip_order(count: usize) -> Vec<usize> {
+    let bits = (usize::BITS - count.saturating_sub(1).leading_zeros()).max(1);
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|i| i.reverse_bits() >> (usize::BITS - bits));
+    order
+}
+
 pub fn strip_times(duration: f64, count: usize) -> Vec<f64> {
     (0..count).map(|i| duration * (i as f64 + 0.5) / count as f64).collect()
 }
@@ -273,26 +253,25 @@ mod tests {
     }
 
     #[test]
-    fn meta_cache_round_trip_and_trim() {
+    fn meta_cache_round_trip() {
         let dir = crate::testutil::temp_dir("cache");
         let cache = Cache { root: dir.clone() };
         let meta = ClipMeta { duration: 12.5, width: Some(1920), height: Some(1080), video_codec: Some("h264".into()), thumb: Some("k.jpg".into()), error: None };
         assert!(cache.read_meta("k").is_none());
         cache.write_meta("k", &meta).unwrap();
         assert_eq!(cache.read_meta("k"), Some(meta));
-        // trim_dir removes oldest first and spares `keep`.
-        let p = dir.join("p");
-        std::fs::create_dir_all(&p).unwrap();
-        for (i, name) in ["a", "b", "c"].iter().enumerate() {
-            let f = p.join(name);
-            std::fs::write(&f, vec![0u8; 100]).unwrap();
-            std::fs::File::options().write(true).open(&f).unwrap().set_modified(SystemTime::now() - Duration::from_secs(100 - i as u64 * 10)).unwrap();
-        }
-        trim_dir(&p, 150, Some(&p.join("a")));
-        let mut left: Vec<_> = std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        left.sort();
-        assert_eq!(left, ["a"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_order_is_a_coarse_first_permutation() {
+        assert_eq!(strip_order(8), [0, 4, 2, 6, 1, 5, 3, 7]);
+        for n in [0, 1, 2, 5, 48, 120] {
+            let mut o = strip_order(n);
+            o.sort_unstable();
+            assert_eq!(o, (0..n).collect::<Vec<_>>());
+        }
+        assert_eq!(&strip_order(48)[..3], &[0, 32, 16]);
     }
 
     #[test]

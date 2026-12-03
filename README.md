@@ -44,13 +44,19 @@ Shortcuts are ignored while a text field has focus.
 
 ## Playback
 
-The webview decodes the video: WebView2 on Windows, WKWebView on macOS, WebKitGTK + GStreamer on Linux. Windows and macOS load files through Tauri's asset protocol, with each file or folder allowed at runtime. GStreamer can't read that scheme reliably, so on Linux media is served from a loopback HTTP server: 127.0.0.1, a random port, a random token in every URL, Range requests, and only files Snip opened.
+The webview decodes the video: WebView2 on Windows, WKWebView on macOS, WebKitGTK + GStreamer on Linux. Opening a file starts loading it at once; nothing waits for the probe, thumbnails or filmstrip (they follow, the filmstrip coarse frames first). Sources are tried in this order:
 
-When a file is unlikely to play (MKV on Windows/macOS, HEVC on Windows, ProRes, MPEG-TS, 10-bit H.264, a non-zero start time…) or the player reports an error, Snip makes a **preview copy** in its cache:
-- **H.264**: remuxed to MP4, which takes about a second.
-- **Anything else**: a fast 720p H.264 transcode, with progress shown.
+| Platform | Order |
+| --- | --- |
+| Windows | loopback HTTP, asset protocol |
+| macOS | asset protocol, loopback HTTP |
+| Linux | loopback HTTP |
 
-Preview copies start at 0 and export times are relative to the source's start, so the timeline lines up with the original. Exports always read the original file. Preview copies are capped at 8 GB, oldest removed first.
+The loopback server is on 127.0.0.1 with a random port and a random token in every URL. It serves only files Snip opened, with Range requests, HEAD, a `Content-Type` per extension (`video/x-matroska` for .mkv) and the current size of a file that is still being written.
+
+If a source fails (`error` event, audio decodes but the video track does not, or no data within 3 s), Snip falls back to a **live stream**: ffmpeg starts at the requested time and streams fragmented MP4 (720p at most, source fps up to 60, AAC stereo) to the player. Video uses a GPU H.264 encoder when a test encode succeeded and GPU use is on in Settings, else x264 ultrafast. Playback starts in about a second whatever the file size. The stream is not seekable, so the timeline is virtual: position = stream start + element time. A seek inside the buffered part is instant; outside it, the stream restarts at the new time (while dragging, after 200 ms of rest, showing the nearest filmstrip frame meanwhile). The player shows "Preview transcoded · 720p". ffmpeg is killed when the player disconnects or a newer stream replaces it.
+
+Times are relative to the file's start time, as exports are. Exports always read the original file. `SNIP_PREVIEW=live` forces the live stream.
 
 ## ffmpeg
 
@@ -87,3 +93,4 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored download_every_plat
 - The Linux clipboard support is X11 only. Pasting into native Wayland apps depends on XWayland clipboard sync.
 - On macOS, the downloaded ffmpeg is run as is. Whether Gatekeeper accepts it depends on how the builds are signed (untested).
 - A Matroska file with a non-zero start time shows a list duration that includes the offset. The player uses the real length.
+- A file that is still being recorded plays up to its size at the time it was opened.
