@@ -136,6 +136,21 @@ export function moveFrame(g: FrameGeometry, start: Frame, delta: Point): Frame {
   return roundFrame(clampFrame({ ...start, x, y }));
 }
 
+/** The frame with each axis snapped to the centre when the box's centre is within `reach` final pixels of the picture's; `g` is the geometry of `f`. An axis with no room is left alone. */
+export function snapFrame(g: FrameGeometry, f: Frame, reach: number): { frame: Frame; x: boolean; y: boolean } {
+  const near = (pos: number, size: number, whole: number) => whole - size > 0 && Math.abs(pos + size / 2 - whole / 2) <= reach;
+  const x = near(g.boxFinal.x, g.boxFinal.w, g.final.w);
+  const y = near(g.boxFinal.y, g.boxFinal.h, g.final.h);
+  return { frame: { ...f, x: x ? 0.5 : f.x, y: y ? 0.5 : f.y }, x, y };
+}
+
+/** The centre lines of the picture after the manual crop, for the snapped axes, as rects (zero width or height) in source pixels. */
+export function guideLines(g: FrameGeometry, snap: { x: boolean; y: boolean }): Rect[] {
+  const { w, h } = g.final;
+  const line = (a: Point, b: Point) => rectOf(g.toSource(a), g.toSource(b));
+  return [...(snap.x ? [line({ x: w / 2, y: 0 }, { x: w / 2, y: h })] : []), ...(snap.y ? [line({ x: 0, y: h / 2 }, { x: w, y: h / 2 })] : [])];
+}
+
 export type Corner = "tl" | "tr" | "bl" | "br";
 
 /** The frame after dragging a corner (of the box as the player shows it) to `at`, in source pixels. The opposite corner stays; the shape stays. */

@@ -119,8 +119,8 @@ export function parseAspect(a: string | null | undefined): { w: number; h: numbe
 /** The aspect if it is usable, else null (source shape). */
 export const validAspect = (a: string | null | undefined): string | null => (parseAspect(a) ? (a as string).replace(/\s+/g, "") : null);
 
-/** The effects with a new shape: the frame keeps its position and goes back to zoom 1. */
-export const withAspect = (e: Effects, aspect: string | null): Effects => ({ ...e, aspect, frame: { ...clampFrame(e.frame), zoom: 1 } });
+/** The effects with a new shape: the frame is centred again at zoom 1. */
+export const withAspect = (e: Effects, aspect: string | null): Effects => ({ ...e, aspect, frame: FRAME_DEFAULT });
 
 /** The next (1) or previous (-1) preset shape, wrapping through the source shape; a custom shape steps to the first or last. */
 export function cycleAspect(current: string | null, dir: 1 | -1): string | null {

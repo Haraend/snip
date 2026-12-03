@@ -226,9 +226,9 @@ test("the crop frame: old prefs are centred, the frame is kept by settings and p
   assert.deepEqual(outputFrame(probe, moved), { w: 540, h: 540 });
 });
 
-test("a new aspect keeps the frame's place and resets its zoom", () => {
+test("a new aspect centres the frame at zoom 1", () => {
   const e = { ...DEFAULT_SETTINGS.effects, aspect: "1:1", frame: { x: 0.2, y: 0.7, zoom: 3 } };
-  assert.deepEqual(withAspect(e, "9:16").frame, { x: 0.2, y: 0.7, zoom: 1 });
+  assert.deepEqual(withAspect(e, "9:16").frame, { x: 0.5, y: 0.5, zoom: 1 });
   assert.equal(withAspect(e, null).aspect, null);
 });
 

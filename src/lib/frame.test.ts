@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cropBox, describeFrame, displaySize, FRAME_DEFAULT, frameGeometry, moveFrame, nudgeFrame, orient, pictureRect, resizeFrame, zoomedBox, zoomFrame } from "./frame.ts";
+import { cropBox, describeFrame, displaySize, FRAME_DEFAULT, frameGeometry, guideLines, isCentred, moveFrame, nudgeFrame, orient, pictureRect, resizeFrame, snapFrame, zoomedBox, zoomFrame } from "./frame.ts";
 
 const none = { crop: null, rotate: 0, flipH: false, flipV: false };
 const hd = { w: 1920, h: 1080 };
@@ -145,4 +145,44 @@ test("describeFrame names a move, a zoom and a reset", () => {
   assert.equal(describeFrame(f(0.5, 0.5), f(0.6, 0.5)).kind, "move");
   assert.equal(describeFrame(f(0.5, 0.5), f(0.5, 0.5, 2)).kind, "zoom");
   assert.equal(describeFrame(f(0.2, 0.5, 2), FRAME_DEFAULT).kind, "reset");
+});
+
+test("snapFrame: snaps an axis to the centre within reach and not outside it", () => {
+  const near = f(0.51, 0.5); // box 8 px off the centre
+  assert.deepEqual(snapFrame(frameGeometry(hd, none, square, near), near, 8), { frame: f(0.5, 0.5), x: true, y: false });
+  const far = f(0.52, 0.5); // 17 px off
+  assert.deepEqual(snapFrame(frameGeometry(hd, none, square, far), far, 8), { frame: far, x: false, y: false });
+});
+
+test("snapFrame: each axis on its own", () => {
+  const p = { w: 1000, h: 1000 };
+  const tall = { w: 9, h: 16 };
+  const at = (x: number, y: number) => ({ x, y, zoom: 2 });
+  const snap = (fr: ReturnType<typeof at>, reach: number) => snapFrame(frameGeometry(p, none, tall, fr), fr, reach);
+  const both = snap(at(0.46, 0.53), 100);
+  assert.deepEqual([both.x, both.y], [true, true]);
+  const onlyY = snap(at(0.2, 0.52), 30);
+  assert.deepEqual([onlyY.x, onlyY.y, onlyY.frame.x, onlyY.frame.y], [false, true, 0.2, 0.5]);
+});
+
+test("snapFrame: an axis with no room cannot snap", () => {
+  const g = frameGeometry(hd, none, square, f(0.3, 0.3));
+  const s = snapFrame(g, f(0.3, 0.3), 5000);
+  assert.deepEqual([s.x, s.y, s.frame.y], [true, false, 0.3]);
+});
+
+test("snapFrame: at zoom 1 the one free axis snaps to the exact centre", () => {
+  const fr = f(0.51, 0.5);
+  const s = snapFrame(frameGeometry(hd, none, square, fr), fr, 20);
+  assert.deepEqual([s.x, s.y, isCentred(s.frame)], [true, false, true]);
+});
+
+test("guideLines: centre lines of the picture, on the source axis the rotation gives", () => {
+  const g = frameGeometry(hd, none, square, FRAME_DEFAULT);
+  assert.deepEqual(guideLines(g, { x: true, y: false }), [{ x: 960, y: 0, w: 0, h: 1080 }]);
+  assert.deepEqual(guideLines(g, { x: false, y: true }), [{ x: 0, y: 540, w: 1920, h: 0 }]);
+  const turned = frameGeometry(hd, { ...none, rotate: 90 }, square, FRAME_DEFAULT);
+  // A vertical line in the turned picture is horizontal in the source.
+  assert.deepEqual(guideLines(turned, { x: true, y: false }), [{ x: 0, y: 540, w: 1920, h: 0 }]);
+  assert.deepEqual(guideLines(g, { x: false, y: false }), []);
 });

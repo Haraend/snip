@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
 import { DEFAULT_PREFS, frameApplies, migratePrefs } from "@/lib/export-prefs";
-import { describeFrame, type Frame } from "@/lib/frame";
+import { describeFrame, FRAME_DEFAULT, type Frame } from "@/lib/frame";
 import * as H from "@/lib/history";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
@@ -279,7 +279,9 @@ export default function App() {
     (async () => {
       const i = await api.appInfo();
       setInfo(i);
-      setPrefsState(migratePrefs(i.settings.export));
+      const saved = migratePrefs(i.settings.export);
+      // Every launch starts with a centred crop frame; within a session it stays where it was put, across clips too.
+      setPrefsState({ ...saved, effects: { ...saved.effects, frame: FRAME_DEFAULT } });
       // A file opened from the command line may already have set its own folder.
       if (!mediaRef.current) void loadList(i.folders[0] ?? i.exportDir);
       // Off by default; says nothing when up to date or offline.

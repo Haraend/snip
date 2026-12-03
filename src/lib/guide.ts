@@ -204,6 +204,7 @@ export const GUIDE: GuideSection[] = [
         items: [
           "Drag the crop frame to move it, or press `Alt+Shift+←`, `Alt+Shift+→`, `Alt+Shift+↑`, or `Alt+Shift+↓`.",
           "Drag a corner to zoom in or out, or press `+` and `-`.",
+          "The crop frame snaps to the centre on each axis while you drag it. Hold `Ctrl` (`Cmd` on macOS) to turn that off.",
           "Double-click the crop frame, or press `0`, to centre it and reset the zoom.",
           "Press `C` to hide or show the crop frame.",
         ],

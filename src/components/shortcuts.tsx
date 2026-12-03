@@ -57,6 +57,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
       [[["Alt", "Shift", "↑"], ["Alt", "Shift", "↓"]], "Move the crop frame up / down"],
       [[["+"], ["-"]], "Zoom the crop frame in / out"],
       [[["0"]], "Centre the crop frame"],
+      [[[mod]], "Hold while dragging the crop frame: no snapping"],
       [[["F2"]], "File name"],
       [[[mod, "Shift", "O"]], "Open the export folder"],
       [[[mod, "Shift", "C"]], "Copy all exported files"],
