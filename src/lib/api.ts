@@ -38,6 +38,8 @@ export interface Effects {
   /** Output shape, "W:H" (positive numbers, 4:1 to 1:4); null keeps the source's. */
   aspect: string | null;
   fill: Fill;
+  /** Where the aspect crop sits (x, y: 0..1 from the top-left) and its zoom (1..8); only for fill crop. */
+  frame: { x: number; y: number; zoom: number };
 }
 
 /** Everything about an export except the selection and the audio tracks. */

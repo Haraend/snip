@@ -67,3 +67,8 @@ export function audioReasons(o: { gif: boolean; sourceTracks: number; ticked: nu
     filters: none ?? copyCodec,
   };
 }
+
+/** The crop frame: a shape to cut to, the Crop fill, and a picture to cut. */
+export function frameWhy(o: { copy: boolean; format: Format; aspect: string | null; fill: "crop" | "blur" }): string | null {
+  return pictureWhy(o.copy, o.format) ?? (o.aspect == null ? NO_ASPECT : o.fill === "blur" ? "Blur keeps the whole picture" : null);
+}

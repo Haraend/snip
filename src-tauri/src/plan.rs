@@ -291,11 +291,27 @@ impl From<Aspect> for String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Fill {
-    /// Cut the picture, centred, to the shape.
+    /// Cut the picture to the shape, placed by the frame.
     #[default]
     Crop,
     /// The whole picture over a blurred copy that fills the frame.
     Blur,
+}
+
+/// Where an aspect crop sits in the picture: the box is the largest box of the shape divided by `zoom`;
+/// `x` and `y` (0..1) place it from the top-left (0.5 is centred).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Frame {
+    pub x: f64,
+    pub y: f64,
+    pub zoom: f64,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Frame { x: 0.5, y: 0.5, zoom: 1.0 }
+    }
 }
 
 /// Finishing touches on the final picture and sound.
@@ -310,6 +326,8 @@ pub struct Effects {
     /// Output shape; `None` keeps the source's.
     pub aspect: Option<Aspect>,
     pub fill: Fill,
+    /// Only for an aspect crop.
+    pub frame: Frame,
 }
 
 /// `Effects` as received: also the old `vertical: "crop" | "blur"`, read as 9:16 with that fill.
@@ -323,6 +341,7 @@ struct EffectsWire {
     sharpen: bool,
     aspect: Option<Aspect>,
     fill: Option<Fill>,
+    frame: Frame,
     vertical: Option<String>,
 }
 
@@ -339,14 +358,14 @@ impl TryFrom<EffectsWire> for Effects {
             Some("crop" | "blur") => {}
             Some(v) => return Err(format!("Invalid vertical mode \"{v}\"")),
         }
-        Ok(Effects { fade_in: w.fade_in, fade_out: w.fade_out, bars: w.bars, pop: w.pop, sharpen: w.sharpen, aspect, fill: fill.unwrap_or_default() })
+        Ok(Effects { fade_in: w.fade_in, fade_out: w.fade_out, bars: w.bars, pop: w.pop, sharpen: w.sharpen, aspect, fill: fill.unwrap_or_default(), frame: w.frame })
     }
 }
 
 impl Effects {
     pub fn any(&self) -> bool {
-        let fill = if self.aspect.is_some() { self.fill } else { Fill::default() };
-        Effects { fill, ..*self } != Effects::default()
+        let (fill, frame) = if self.aspect.is_some() { (self.fill, self.frame) } else { Default::default() };
+        Effects { fill, frame, ..*self } != Effects::default()
     }
 }
 
@@ -1611,18 +1630,30 @@ fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64]
     g.join(";")
 }
 
-/// A picture made to another shape: how, and the frame it has before any scaling.
-type Shape = (Fill, (u32, u32));
+/// A picture made to another shape: how, the frame it has before any scaling, and for a crop off
+/// the centre the top-left corner of the box.
+type Shape = (Fill, (u32, u32), Option<(u32, u32)>);
 
 /// The frame a source frame becomes at the effects' aspect ratio, `None` when that is the frame
-/// itself. Crop: the largest even box of the shape inside it. Blur: as short as the source, scaled
-/// down when that is longer than the source's long side.
+/// itself. Crop: the largest even box of the shape inside it, divided by the frame's zoom (at least
+/// 16 px a side), placed by the frame's x and y. Blur: as short as the source, scaled down when
+/// that is longer than the source's long side.
 fn reframe(e: &Effects, (w, h): (u32, u32)) -> Option<Shape> {
     let a = e.aspect?;
+    let mut at = None;
     let frame = match e.fill {
         Fill::Crop => {
             let fit = |side: u32, num: f64, den: f64| (((side as f64 * num / den + 1e-6).floor() as u32) & !1).max(2);
-            if w as f64 / h as f64 > a.ratio() { (fit(h, a.w, a.h), h) } else { (w, fit(w, a.h, a.w)) }
+            let (bw, bh) = if w as f64 / h as f64 > a.ratio() { (fit(h, a.w, a.h), h) } else { (w, fit(w, a.h, a.w)) };
+            if e.frame == Frame::default() {
+                (bw, bh)
+            } else {
+                let k = (1.0 / e.frame.zoom.clamp(1.0, 8.0)).max(16.0 / bw.min(bh) as f64).min(1.0);
+                let (zw, zh) = (fit(bw, k, 1.0), fit(bh, k, 1.0));
+                let place = |room: u32, t: f64| (room as f64 * t.clamp(0.0, 1.0) / 2.0).round() as u32 * 2;
+                at = Some((place(w - zw, e.frame.x), place(h - zh, e.frame.y)));
+                (zw, zh)
+            }
         }
         Fill::Blur => {
             let short = w.min(h) as f64;
@@ -1631,7 +1662,7 @@ fn reframe(e: &Effects, (w, h): (u32, u32)) -> Option<Shape> {
             (even(bw * k), even(bh * k))
         }
     };
-    (frame != (w, h)).then_some((e.fill, frame))
+    (frame != (w, h)).then_some((e.fill, frame, at))
 }
 
 /// Picture effects after the pieces are one: `head` filters, then (when reframed) the new shape at
@@ -1641,14 +1672,17 @@ fn fx_graph(inl: &str, head: &[String], shape: Option<Shape>, out: (u32, u32), t
     let mut f: Vec<String> = head.to_vec();
     match shape {
         None => {}
-        Some((Fill::Crop, c)) => {
-            f.push(format!("crop={}:{}", c.0, c.1));
+        Some((Fill::Crop, c, at)) => {
+            f.push(match at {
+                Some((x, y)) => format!("crop={}:{}:{x}:{y}", c.0, c.1),
+                None => format!("crop={}:{}", c.0, c.1),
+            });
             if c != out {
                 f.push(format!("scale={}:{}", out.0, out.1));
             }
             f.push("setsar=1".into());
         }
-        Some((Fill::Blur, _)) => {
+        Some((Fill::Blur, ..)) => {
             let (ow, oh) = out;
             let (sw, sh) = (even(ow as f64 / 4.0), even(oh as f64 / 4.0));
             let mut g = if f.is_empty() { String::new() } else { format!("{},", f.join(",")) };
@@ -1987,7 +2021,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
             }
             let mut display = v.display_size();
             let shape = reframe(&o.effects, (display.0 / 2 * 2, display.1 / 2 * 2));
-            if let Some((_, f)) = shape {
+            if let Some((_, f, _)) = shape {
                 display = f;
             }
             let src_fps = v.fps.max(1.0);
@@ -2099,7 +2133,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
     // A reframed picture: the new frame is the picture's size from here on.
     let src_frame = (disp.0 / 2 * 2, disp.1 / 2 * 2);
     let shape = reframe(&o.effects, src_frame);
-    if let Some((_, f)) = shape {
+    if let Some((_, f, _)) = shape {
         disp = f;
     }
     let src_short = disp.0.min(disp.1);
@@ -3380,7 +3414,7 @@ mod tests {
     fn effect_filters_in_order() {
         let p = src();
         let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        o.effects = Effects { fade_in: 1.0, fade_out: 2.0, bars: true, pop: true, sharpen: true, aspect: None, fill: Fill::Crop };
+        o.effects = Effects { fade_in: 1.0, fade_out: 2.0, bars: true, pop: true, sharpen: true, aspect: None, fill: Fill::Crop, frame: Frame::default() };
         let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
         // 1920x1080: bars of (1080 - 1920/2.35) / 2 = 131 -> 130 px, after the colour work, fades last.
         assert!(
@@ -3586,6 +3620,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn framed(t: &str, x: f64, y: f64, zoom: f64) -> Effects {
+        Effects { frame: Frame { x, y, zoom }, ..shaped(t, Fill::Crop) }
+    }
+
+    /// Box size and top-left corner of an aspect crop.
+    fn boxed(e: &Effects, src: (u32, u32)) -> ((u32, u32), Option<(u32, u32)>) {
+        let s = reframe(e, src).unwrap();
+        (s.1, s.2)
+    }
+
+    #[test]
+    fn frame_box_and_offsets() {
+        let hd = (1920, 1080);
+        // Centred and absent: the plain crop, as before.
+        assert_eq!(boxed(&shaped("1:1", Fill::Crop), hd), ((1080, 1080), None));
+        assert_eq!(boxed(&framed("1:1", 0.5, 0.5, 1.0), hd), ((1080, 1080), None));
+        // Corners and centre of the room (840 px across).
+        assert_eq!(boxed(&framed("1:1", 0.0, 0.0, 1.0), hd), ((1080, 1080), Some((0, 0))));
+        assert_eq!(boxed(&framed("1:1", 1.0, 1.0, 1.0), hd), ((1080, 1080), Some((840, 0))));
+        assert_eq!(boxed(&framed("1:1", 0.25, 0.5, 1.0), hd), ((1080, 1080), Some((210, 0))));
+        // Zoom 2 halves the box; the room grows to the rest of the picture.
+        assert_eq!(boxed(&framed("1:1", 0.5, 0.5, 2.0), hd), ((540, 540), Some((690, 270))));
+        assert_eq!(boxed(&framed("1:1", 1.0, 1.0, 2.0), hd), ((540, 540), Some((1380, 540))));
+        assert_eq!(boxed(&framed("9:16", 0.0, 1.0, 2.0), hd), ((302, 540), Some((0, 540))));
+        // Clamped: zoom 1..8, x and y 0..1, never under 16 px, always even.
+        assert_eq!(boxed(&framed("1:1", 0.0, 0.0, 0.2), hd), ((1080, 1080), Some((0, 0))));
+        assert_eq!(boxed(&framed("1:1", -3.0, 7.0, 1.0), hd), ((1080, 1080), Some((0, 0))));
+        assert_eq!(boxed(&framed("1:1", 0.0, 0.0, 99.0), hd).0, (134, 134));
+        assert_eq!(boxed(&framed("1:1", 0.0, 0.0, 8.0), (100, 100)).0, (16, 16));
+        assert_eq!(boxed(&framed("9:16", 1.0, 1.0, 8.0), (360, 640)).0, (44, 80));
+        assert_eq!(boxed(&framed("9:16", 0.0, 0.0, 8.0), (64, 114)).0, (16, 28));
+        // Offsets round to even pixels: 0.33 of 840 is 277.2.
+        assert_eq!(boxed(&framed("1:1", 0.33, 0.5, 1.0), hd).1, Some((278, 0)));
+        for (x, y, z) in [(0.13, 0.77, 1.7), (0.5, 0.5, 3.3), (0.91, 0.02, 7.9)] {
+            let ((w, h), at) = boxed(&framed("9:16", x, y, z), hd);
+            let (ox, oy) = at.unwrap();
+            assert!(w % 2 == 0 && h % 2 == 0 && ox % 2 == 0 && oy % 2 == 0 && ox + w <= 1920 && oy + h <= 1080, "{x} {y} {z}: {w}x{h}+{ox}+{oy}");
+        }
+        // Not for blur or without a shape.
+        let blur = Effects { frame: Frame { x: 0.0, y: 0.0, zoom: 3.0 }, ..shaped("1:1", Fill::Blur) };
+        assert_eq!(reframe(&blur, hd), reframe(&shaped("1:1", Fill::Blur), hd));
+        assert!(!Effects { frame: Frame { x: 0.0, y: 0.0, zoom: 3.0 }, ..Effects::default() }.any());
+    }
+
+    #[test]
+    fn frame_in_plans_and_json() {
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let plain = argv(&build(&src(), &o, &caps()).unwrap());
+        // Absent's defaults and an explicit centred frame leave the command as it was.
+        o.effects = shaped("1:1", Fill::Crop);
+        let centred = argv(&build(&src(), &o, &caps()).unwrap());
+        assert!(centred[0].contains("[0:v:0]crop=1080:1080,setsar=1[v]"), "{}", centred[0]);
+        let e: Effects = serde_json::from_str(r#"{"aspect":"1:1","frame":{"x":0.5,"y":0.5,"zoom":1}}"#).unwrap();
+        o.effects = e;
+        assert_eq!(argv(&build(&src(), &o, &caps()).unwrap()), centred);
+        let e: Effects = serde_json::from_str(r#"{"aspect":"1:1","frame":{"x":0}}"#).unwrap();
+        assert_eq!(e.frame, Frame { x: 0.0, y: 0.5, zoom: 1.0 });
+        assert_eq!(serde_json::from_str::<Effects>("{}").unwrap().frame, Frame::default());
+        assert_eq!(plain.len(), centred.len());
+        // Placed and zoomed: the summary is the zoomed frame, the crop has the offsets.
+        o.effects = framed("1:1", 1.0, 0.0, 2.0);
+        let plan = build(&src(), &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(540), Some(540)));
+        assert!(argv(&plan)[0].contains("[0:v:0]crop=540:540:1380:0,setsar=1[v]"), "{}", argv(&plan)[0]);
+        // The resolution setting scales the zoomed frame.
+        o.resolution = Pick::Value(360);
+        let plan = build(&src(), &o, &caps()).unwrap();
+        assert!(argv(&plan)[0].contains("crop=540:540:1380:0,scale=360:360,setsar=1[v]"), "{}", argv(&plan)[0]);
+        // After a manual crop and rotation: the box is in the rotated picture.
+        o.resolution = Pick::Auto;
+        o.rotate = 90;
+        o.effects = framed("1:1", 0.0, 1.0, 1.0);
+        let a = argv(&build(&src(), &o, &caps()).unwrap()).remove(0);
+        assert!(a.contains("transpose=1,crop=1080:1080:0:840,setsar=1"), "{a}");
+        // GIF and joins take the same crop.
+        let mut gif = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+        gif.effects = framed("1:1", 0.0, 0.0, 2.0);
+        let plan = build(&src(), &gif, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(480), Some(480)));
+        assert!(argv(&plan)[0].contains("crop=540:540:0:0,scale=480:480"), "{}", argv(&plan)[0]);
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        let mut j = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        j.effects = framed("1:1", 1.0, 0.5, 1.0);
+        let plan = join(&ps, &[&src(), &src()], &j).unwrap();
+        assert!(graph_of(&jargv(&plan)[0]).contains("[j];[j]crop=1080:1080:840:0,setsar=1[v]"));
     }
 
     #[test]

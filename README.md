@@ -77,6 +77,10 @@ Ctrl is Cmd on macOS.
 | Shift+T | Mix the ticked tracks into one / keep them separate |
 | A / Shift+A | Next / previous aspect ratio (Source, 16:9, 21:9, 4:3, 1:1, 4:5, 9:16) |
 | B | Aspect fill: crop / blur |
+| C | Show / hide the crop frame |
+| Alt+Shift+Arrows | Move the crop frame |
+| + / - | Zoom the crop frame in / out |
+| 0 | Centre the crop frame |
 | F2 | File name field |
 | Ctrl+Shift+O | Open the export folder |
 | Ctrl+Shift+C | Copy all files of the last export |
@@ -124,7 +128,7 @@ Single-key shortcuts are ignored while a text field has focus.
 - **Average bitrate** (settings dialog): a video bitrate in kbps; the size is bitrate × length.
 - **Original quality**: stream copy. The cut starts at the keyframe before the in point. When the selection already fits a size goal, the bar shows **No re-encode**, which runs the copy with one click.
 - **Resolution** Auto / Source / 1440p…360p or a custom width × height (aspect lock, even numbers), and **frame rate** Auto / Source / 60…15 fps or a custom value. Fixed values above the source are disabled with the source's own value as the reason. Frame rate never goes above the source. For a size goal, Auto walks a ladder (source@60 → 1440p60 → 1080p60 → 720p60 → 720p30 → 480p30 → 360p30) and stops at the first step with enough bits per pixel for the codec. The step it picks is shown before you export, in the bar (`Auto · 720p`, `Auto · 30 fps`).
-- **Aspect ratio**: Source, 16:9, 21:9, 4:3, 1:1, 4:5, 9:16 or a custom W:H (decimals allowed, 4:1 to 1:4). **Crop** cuts the picture, centred, to the largest even box of that shape; **Blur** keeps the whole picture over a blurred, enlarged copy of itself: the short side stays the source's and the long side is capped at the source's long side (1920×1080 → 9:16 is 1080×1920, → 1:1 is 1080×1080, → 21:9 is 1920×822). It is applied after crop and rotation and before the resolution, and disabled for stream copy and audio-only formats. The settings dialog shows the resulting size. An old saved 9:16 vertical setting is read as 9:16 with the same fill.
+- **Aspect ratio**: Source, 16:9, 21:9, 4:3, 1:1, 4:5, 9:16 or a custom W:H (decimals allowed, 4:1 to 1:4). **Crop** cuts the picture to the largest even box of that shape, divided by a zoom (1× to 8×, never under 16 px a side) and placed by X and Y (centred by default); **Blur** keeps the whole picture over a blurred, enlarged copy of itself: the short side stays the source's and the long side is capped at the source's long side (1920×1080 → 9:16 is 1080×1920, → 1:1 is 1080×1080, → 21:9 is 1920×822). It is applied after crop and rotation and before the resolution, and disabled for stream copy and audio-only formats. While Crop is the fill, the player draws the box over the picture and dims what is cut (also what a manual crop removes; rotate and flip are followed). Drag the box to move it, drag a corner to zoom, double-click to centre; a click without movement still plays or pauses. `C` hides and shows it. The settings dialog has X, Y and Zoom fields in percent and a reset button, and shows the resulting size. Changing the aspect ratio keeps X and Y and resets the zoom. Absent from stream copy, audio-only formats, Blur and Source. The settings dialog shows the resulting size. An old saved 9:16 vertical setting is read as 9:16 with the same fill.
 - **Formats**: MP4 H.264 (default), MP4 H.265, MP4 AV1 (SVT-AV1), WebM VP9, GIF (palette per clip, 480 px / 15 fps by default), MP3, M4A. A format whose encoder is missing from the ffmpeg build is disabled.
 - **Audio tracks**: one checkbox per track in the bar and in the dialog; the menu stays open until you click outside it or press Escape. Default is all tracks. Two or more ticked tracks show a choice at the bottom of the menu (and under the tracks in the dialog): **Mix into one** (default) or **Separate tracks**, which keeps each as its own track in the file. MP3 and M4A files always mix and say so. One track is copied when the codec fits the container, none means no audio. The trigger reads `Tracks 1+2 · mixed` or `· separate`.
 - **GPU**: NVENC, AMF, Quick Sync or VideoToolbox are used for H.264/H.265 when the encoder is in the build *and* a test encode succeeds. If a GPU encode fails mid-job, Snip redoes it on the CPU. GPU encoders run one pass. The GPU can be turned off in Settings.
@@ -149,7 +153,7 @@ The gear button in the export bar opens a dialog. The bar and the dialog edit th
 
 | Tab | Options |
 | --- | --- |
-| Video | codec; encoder (Auto, a working GPU encoder, CPU); rate control (target size, quality with a CRF/CQ number, bitrate, stream copy); speed; passes; resolution presets or custom width × height; frame rate presets or custom; rotate 0/90/180/270; flip; crop in pixels; aspect ratio with its Crop / Blur fill |
+| Video | codec; encoder (Auto, a working GPU encoder, CPU); rate control (target size, quality with a CRF/CQ number, bitrate, stream copy); speed; passes; resolution presets or custom width × height; frame rate presets or custom; rotate 0/90/180/270; flip; crop in pixels; aspect ratio with its Crop / Blur fill and the crop frame (X, Y, zoom) |
 | Audio | tracks, and mix or separate for several; codec (Auto, AAC, Opus, MP3, Copy); bitrate; channels (Auto, Stereo, Mono); gain in dB; loudness normalisation (loudnorm, −16 LUFS) |
 | Effects | fade in and fade out in seconds (0 is off); cinematic 2.35:1 bars; colour boost; sharpen |
 | Output | container (MP4, MKV, WebM, MOV, limited to what the codecs allow); file name; export folder |

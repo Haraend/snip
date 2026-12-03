@@ -6,7 +6,8 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
-import { DEFAULT_PREFS, migratePrefs } from "@/lib/export-prefs";
+import { DEFAULT_PREFS, frameApplies, migratePrefs } from "@/lib/export-prefs";
+import type { Frame } from "@/lib/frame";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
 import { SettingsPage } from "@/components/settings-page";
@@ -30,6 +31,7 @@ import { cn } from "@/lib/utils";
 
 const STRIP_FRAMES = 48;
 const LIST_KEY = "snip.list";
+const FRAME_KEY = "snip.frame";
 const NARROW = 1000;
 
 type View = "player" | "settings";
@@ -67,6 +69,7 @@ export default function App() {
   const [segs, setSegs] = useState<Segments>(() => full(0));
   const [frames, setFrames] = useState<(string | null)[]>([]);
   const [prefs, setPrefsState] = useState<ExportPrefs>(DEFAULT_PREFS);
+  const [frameShown, setFrameShown] = useState(() => localStorage.getItem(FRAME_KEY) !== "hidden");
   const [dragging, setDragging] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
   const [selection, setSelection] = useState<sel.Selection>(sel.NONE);
@@ -107,6 +110,12 @@ export default function App() {
     },
     [info, saveSettings],
   );
+
+  const setFrame = useCallback((frame: Frame) => setPrefs({ ...prefs, effects: { ...prefs.effects, frame } }), [prefs, setPrefs]);
+  const toggleFrame = () => {
+    setFrameShown(!frameShown);
+    localStorage.setItem(FRAME_KEY, frameShown ? "hidden" : "shown");
+  };
 
   const recheck = useCallback(async () => {
     setChecking(true);
@@ -421,6 +430,11 @@ export default function App() {
         return;
       }
       if (e.altKey && !mod && !isTyping(e.target) && view === "player") {
+        if (e.shiftKey && e.code.startsWith("Arrow")) {
+          e.preventDefault();
+          exporter.current?.nudgeFrame(e.code === "ArrowLeft" ? -1 : e.code === "ArrowRight" ? 1 : 0, e.code === "ArrowUp" ? -1 : e.code === "ArrowDown" ? 1 : 0);
+          return;
+        }
         const r = reelRef.current;
         const keys = reelKeys.current;
         const acts: Record<string, () => void> = {
@@ -468,6 +482,11 @@ export default function App() {
         a: () => exporter.current?.cycleAspect(1),
         A: () => exporter.current?.cycleAspect(-1),
         b: () => exporter.current?.toggleFill(),
+        c: () => exporter.current?.toggleFrame(),
+        "+": () => exporter.current?.zoomFrame(1),
+        "=": () => exporter.current?.zoomFrame(1),
+        "-": () => exporter.current?.zoomFrame(-1),
+        "0": () => exporter.current?.resetFrame(),
         Home: () => p.toStart(),
         End: () => p.toEnd(),
         ArrowUp: () => p.volumeBy(0.05),
@@ -754,6 +773,8 @@ export default function App() {
               onRetry={() => lastPath && void openFile(lastPath)}
               inReel={!!opened && R.indexOf(reel, opened.path) >= 0}
               onToggleReel={toggleReel}
+              frameSettings={frameShown && frameApplies(prefs.effects, { copy: prefs.goal.kind === "copy", tools }, prefs.format) ? prefs : null}
+              onFrame={setFrame}
             />
             <ExportBar
               ref={exporter}
@@ -776,6 +797,7 @@ export default function App() {
               onRemovePiece={(i) => commitReel(R.remove(reelRef.current, i))}
               onMovePiece={(from, to) => commitReel(R.move(reelRef.current, from, to))}
               onClearReel={() => commitReel(R.clear(reelRef.current))}
+              onToggleFrame={toggleFrame}
             />
           </div>
         </div>

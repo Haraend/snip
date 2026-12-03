@@ -1,11 +1,13 @@
-import { RectangleHorizontal } from "lucide-react";
+import { RectangleHorizontal, RotateCcw } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Segmented } from "@/components/ui/tabs";
 import { Why } from "@/components/ui/tooltip";
 import type { Effects } from "@/lib/api";
 import { ASPECTS, parseAspect } from "@/lib/export-prefs";
+import { clampFrame, FRAME_DEFAULT, type Frame, isCentred, MAX_ZOOM, roundFrame } from "@/lib/frame";
 
 /** A shape that is not one of the presets. */
 const CUSTOM_START = "3:2";
@@ -96,6 +98,51 @@ export function FillSegmented({ fill, onFill, reason, className }: { fill: Effec
           { value: "blur", label: "Blur" },
         ]}
       />
+    </Why>
+  );
+}
+
+/** A percentage, applied on Enter or when the field loses focus; a value out of range snaps back. */
+function PercentInput({ label, value, min, max, onChange, disabled }: { label: string; value: number; min: number; max: number; onChange: (v: number) => void; disabled: boolean }) {
+  const shown = String(Math.round(value * 100));
+  const [text, setText] = useState(shown);
+  useEffect(() => setText(shown), [shown]);
+  const commit = () => {
+    const n = Number.parseFloat(text.replace(",", "."));
+    if (Number.isFinite(n) && n >= min && n <= max) onChange(n / 100);
+    else setText(shown);
+  };
+  return (
+    <label className="flex items-center gap-1 text-xs text-fg-faint">
+      {label}
+      <Input
+        className="w-16 shrink-0 tabular"
+        inputMode="decimal"
+        aria-label={`Frame ${label}`}
+        disabled={disabled}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+      />
+      <span>%</span>
+    </label>
+  );
+}
+
+/** Where the crop sits: X and Y from the top-left, Zoom, and back to centred. */
+export function FrameControls({ frame, onFrame, reason }: { frame: Frame; onFrame: (f: Frame) => void; reason: string | null }) {
+  const set = (patch: Partial<Frame>) => onFrame(roundFrame(clampFrame({ ...frame, ...patch })));
+  return (
+    <Why reason={reason} className="self-start">
+      <div className="flex items-center gap-2">
+        <PercentInput label="X" value={frame.x} min={0} max={100} disabled={!!reason} onChange={(x) => set({ x })} />
+        <PercentInput label="Y" value={frame.y} min={0} max={100} disabled={!!reason} onChange={(y) => set({ y })} />
+        <PercentInput label="Zoom" value={frame.zoom} min={100} max={MAX_ZOOM * 100} disabled={!!reason} onChange={(zoom) => set({ zoom })} />
+        <Button variant="ghost" size="icon" aria-label="Reset frame" disabled={!!reason || isCentred(frame)} onClick={() => onFrame(FRAME_DEFAULT)}>
+          <RotateCcw />
+        </Button>
+      </div>
     </Why>
   );
 }

@@ -2,7 +2,7 @@ import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { Copy, Film, FolderOpen, Gauge, Link2, Monitor, Trash2, Unlink2 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { AspectCustom, AspectSelect, FillSegmented } from "@/components/aspect-controls";
+import { AspectCustom, AspectSelect, FillSegmented, FrameControls } from "@/components/aspect-controls";
 import { MODE_LABEL } from "@/components/audio-tracks";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -15,9 +15,9 @@ import { Segmented, Tabs, TabsContent, TabsList, TabsTrigger } from "@/component
 import { Why } from "@/components/ui/tooltip";
 import { api, type AudioCodec, type AudioMode, type Channels, type Container, type Effects, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
 import {
-  ASPECTS, BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, outputFrame, sameSettings, settingsOf, summaryText, tickedCount, trackLabel,
+  ASPECTS, BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, outputFrame, sameSettings, settingsOf, summaryText, tickedCount, trackLabel, withAspect,
 } from "@/lib/export-prefs";
-import { audioReasons, COPY_WHY, NO_ASPECT, formatItemWhy, fpsItemWhy, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy, videoCodecWhy } from "@/lib/reasons";
+import { audioReasons, COPY_WHY, frameWhy, NO_ASPECT, formatItemWhy, fpsItemWhy, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy, videoCodecWhy } from "@/lib/reasons";
 
 const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel Quick Sync", videotoolbox: "VideoToolbox" };
 const SOFTWARE: Record<string, string> = { "mp4-h264": "libx264", "mp4-h265": "libx265", "mp4-av1": "libsvtav1", "webm-vp9": "libvpx-vp9" };
@@ -454,10 +454,11 @@ export function ExportDialog({
               </Row>
               <Row label="Aspect ratio" hint={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : aspect && frame ? `Result ${frame.w}×${frame.h}` : aspect == null ? NO_ASPECT : undefined)}>
                 <div className="flex items-center gap-2">
-                  <AspectSelect aspect={aspect} fill={prefs.effects.fill} onAspect={(a) => fx({ aspect: a })} reason={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : null)} className="w-32 shrink-0" />
-                  {aspect != null && !ASPECTS.includes(aspect) && <AspectCustom aspect={aspect} onAspect={(a) => fx({ aspect: a })} reason={noPictureWhy} />}
+                  <AspectSelect aspect={aspect} fill={prefs.effects.fill} onAspect={(a) => set({ effects: withAspect(prefs.effects, a) })} reason={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : null)} className="w-32 shrink-0" />
+                  {aspect != null && !ASPECTS.includes(aspect) && <AspectCustom aspect={aspect} onAspect={(a) => set({ effects: withAspect(prefs.effects, a) })} reason={noPictureWhy} />}
                   <FillSegmented fill={prefs.effects.fill} onFill={(v) => fx({ fill: v })} reason={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : aspect == null ? NO_ASPECT : null)} />
                 </div>
+                {aspect != null && <FrameControls frame={prefs.effects.frame} onFrame={(f) => fx({ frame: f })} reason={frameWhy({ copy, format: prefs.format, aspect, fill: prefs.effects.fill })} />}
               </Row>
             </TabsContent>
 

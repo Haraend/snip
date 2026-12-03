@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExportPrefs, Transition } from "./api.ts";
-import { aspectFrame, BUILTIN_PRESETS, cycleAspect, cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, migratePrefs, outputFrame, parseAspect, resolvedFps, resolvedResolution, sameSettings, settingsOf, tickedCount, trackSummary } from "./export-prefs.ts";
+import { aspectFrame, BUILTIN_PRESETS, cycleAspect, cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, frameApplies, migratePrefs, outputFrame, parseAspect, resolvedFps, resolvedResolution, sameSettings, settingsOf, tickedCount, trackSummary, withAspect } from "./export-prefs.ts";
 import { setSpeed, setVolume, toRanges } from "./segments.ts";
 
 const live = { copy: false, tools: null };
@@ -47,11 +47,11 @@ test("cycling skips unavailable styles and wraps both ways", () => {
 });
 
 test("effects drop for stream copy and for what this build lacks", () => {
-  const e = { fadeIn: 1, fadeOut: 2, bars: true, pop: true, sharpen: true, aspect: "9:16", fill: "blur" as const };
+  const e = { fadeIn: 1, fadeOut: 2, bars: true, pop: true, sharpen: true, aspect: "9:16", fill: "blur" as const, frame: DEFAULT_SETTINGS.effects.frame };
   assert.deepEqual(effectiveEffects(e, live), e);
   assert.deepEqual(effectiveEffects(e, { copy: true, tools: null }), DEFAULT_SETTINGS.effects);
   const part = effectiveEffects(e, { copy: false, tools: { unavailableEffects: ["sharpen", "fadeOut", "aspect"] } });
-  assert.deepEqual(part, { fadeIn: 1, fadeOut: 0, bars: true, pop: true, sharpen: false, aspect: null, fill: "blur" });
+  assert.deepEqual(part, { fadeIn: 1, fadeOut: 0, bars: true, pop: true, sharpen: false, aspect: null, fill: "blur", frame: DEFAULT_SETTINGS.effects.frame });
   assert.equal(effectCount(e), 5, "the aspect ratio is a Video tab setting and does not count");
   assert.equal(effectCount(DEFAULT_SETTINGS.effects), 0);
   assert.equal(effectCount({ ...DEFAULT_SETTINGS.effects, fadeIn: 0.5, aspect: "1:1" }), 1);
@@ -73,7 +73,7 @@ test("single export sends the active segment's speed and volume and the effects"
   assert.equal(o.playbackSpeed, 0.5);
   assert.equal(o.volume, 0);
   assert.equal(o.transition, undefined);
-  assert.deepEqual(o.effects, { fadeIn: 0.5, fadeOut: 0, bars: true, pop: false, sharpen: false, aspect: null, fill: "crop" });
+  assert.deepEqual(o.effects, { fadeIn: 0.5, fadeOut: 0, bars: true, pop: false, sharpen: false, aspect: null, fill: "crop", frame: DEFAULT_SETTINGS.effects.frame });
   assert.equal(o.speed, "balanced", "the encoder preset keeps its own key");
   const plain = json(exportOptions("single", DEFAULT_PREFS, live, base, { start: 5, end: 15 }));
   assert.equal(plain.playbackSpeed, 1);
@@ -201,4 +201,37 @@ test("Auto resolves to what the plan chose", () => {
   assert.equal(resolvedFps(s), "29.97 fps");
   assert.equal(resolvedResolution(undefined), null);
   assert.equal(resolvedFps({ fps: null } as Parameters<typeof resolvedFps>[0]), null);
+});
+
+test("the crop frame: old prefs are centred, the frame is kept by settings and presets, zoom shrinks the result", () => {
+  const old = migratePrefs({ effects: { aspect: "1:1", fill: "crop" } } as unknown as Partial<ExportPrefs>);
+  assert.deepEqual(old.effects.frame, { x: 0.5, y: 0.5, zoom: 1 });
+  const odd = migratePrefs({ effects: { aspect: "1:1", frame: { x: 3, y: -1, zoom: 20 } } } as unknown as Partial<ExportPrefs>);
+  assert.deepEqual(odd.effects.frame, { x: 1, y: 0, zoom: 8 });
+  const moved = { ...DEFAULT_PREFS, effects: { ...DEFAULT_PREFS.effects, aspect: "1:1", frame: { x: 0.2, y: 0.5, zoom: 2 } } };
+  assert.deepEqual(settingsOf(moved).effects.frame, { x: 0.2, y: 0.5, zoom: 2 });
+  assert.equal(sameSettings(DEFAULT_PREFS, moved), false);
+  assert.deepEqual(effectiveEffects(moved.effects, { copy: false, tools: null }).frame, { x: 0.2, y: 0.5, zoom: 2 });
+  assert.deepEqual(aspectFrame({ w: 1920, h: 1080 }, "1:1", "crop", 2), { w: 540, h: 540 });
+  assert.deepEqual(aspectFrame({ w: 1920, h: 1080 }, "1:1", "blur", 2), { w: 1080, h: 1080 });
+  const probe = { duration: 1, startTime: 0, format: "mp4", size: 1, bitrate: null, audio: [], video: { codec: "h264", width: 1920, height: 1080, fps: 30, pixFmt: "yuv420p", rotation: 0, bitrate: null } };
+  assert.deepEqual(outputFrame(probe, moved), { w: 540, h: 540 });
+});
+
+test("a new aspect keeps the frame's place and resets its zoom", () => {
+  const e = { ...DEFAULT_SETTINGS.effects, aspect: "1:1", frame: { x: 0.2, y: 0.7, zoom: 3 } };
+  assert.deepEqual(withAspect(e, "9:16").frame, { x: 0.2, y: 0.7, zoom: 1 });
+  assert.equal(withAspect(e, null).aspect, null);
+});
+
+test("the frame is drawn for a crop to a shape, not for stream copy, audio, blur or the source shape", () => {
+  const on = { ...DEFAULT_SETTINGS.effects, aspect: "1:1" };
+  const caps = { copy: false, tools: null };
+  assert.equal(frameApplies(on, caps, "mp4-h264"), true);
+  assert.equal(frameApplies(on, caps, "gif"), true);
+  assert.equal(frameApplies(on, { ...caps, copy: true }, "mp4-h264"), false);
+  assert.equal(frameApplies(on, caps, "mp3"), false);
+  assert.equal(frameApplies({ ...on, fill: "blur" }, caps, "mp4-h264"), false);
+  assert.equal(frameApplies({ ...on, aspect: null }, caps, "mp4-h264"), false);
+  assert.equal(frameApplies(on, { copy: false, tools: { unavailableTransitions: [], unavailableEffects: ["aspect"] } }, "mp4-h264"), false);
 });

@@ -19,8 +19,9 @@ import {
   api, type ClipEntry, errorText, type ExportEvent, type FileFailure, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
-import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, resolvedFps, resolvedResolution, summaryText, tickedCount } from "@/lib/export-prefs";
-import { COPY_WHY, exportWhy, NO_ASPECT, formatItemWhy, formatWhy, fpsItemWhy, mixedAnyway, NO_VIDEO, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy } from "@/lib/reasons";
+import { FRAME_DEFAULT, type Frame, nudgeFrame, zoomFrame } from "@/lib/frame";
+import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, resolvedFps, resolvedResolution, summaryText, tickedCount, withAspect } from "@/lib/export-prefs";
+import { COPY_WHY, exportWhy, frameWhy, NO_ASPECT, formatItemWhy, formatWhy, fpsItemWhy, mixedAnyway, NO_VIDEO, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy } from "@/lib/reasons";
 import { explainPiece, flatten, length as pieceLength, type Reel, toPieces, total as reelTotal } from "@/lib/reel";
 import { activeOf, batchEstimate, combinePreviews, isAltered, type Segments, toRanges } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
@@ -45,6 +46,14 @@ export interface ExportHandle {
   cycleAspect(dir: 1 | -1): void;
   /** Aspect fill: crop <-> blur. */
   toggleFill(): void;
+  /** Move the crop frame by a step of the room left (-1, 0, 1 on each axis). */
+  nudgeFrame(dx: -1 | 0 | 1, dy: -1 | 0 | 1): void;
+  /** Zoom the crop frame in (1) or out (-1). */
+  zoomFrame(dir: 1 | -1): void;
+  /** Centre the crop frame at zoom 1. */
+  resetFrame(): void;
+  /** Show or hide the crop frame on the player. */
+  toggleFrame(): void;
   /** Several tracks: mixed into one <-> kept separate. */
   toggleAudioMode(): void;
   /** Export the reel. */
@@ -66,6 +75,9 @@ function loadMode(): Mode {
 
 const RESOLUTIONS = ["1440", "1080", "720", "480", "360"];
 const FRAME_RATES = ["60", "30", "24", "15"];
+/** Share of the room one nudge moves the crop frame, and how much one key press zooms. */
+const FRAME_STEP = 0.02;
+const ZOOM_STEP = 0.25;
 
 function goalValue(g: Goal, presets: SizePreset[]): string {
   if (g.kind === "size") return presets.some((p) => p.mb === g.mb) ? `size:${g.mb}` : "custom";
@@ -97,6 +109,7 @@ export function ExportBar({
   onRemovePiece,
   onMovePiece,
   onClearReel,
+  onToggleFrame,
 }: {
   ref: Ref<ExportHandle>;
   media: MediaInfo | null;
@@ -120,6 +133,8 @@ export function ExportBar({
   onRemovePiece: (i: number) => void;
   onMovePiece: (from: number, to: number) => void;
   onClearReel: () => void;
+  /** Show or hide the crop frame on the player. */
+  onToggleFrame: () => void;
 }) {
   const [picked, setPicked] = useState<{ path: string | null; tracks: number[] }>({ path: null, tracks: [] });
   const [name, setName] = useState("");
@@ -346,6 +361,11 @@ export function ExportBar({
   resultRef.current = result;
   const previewRef = useRef(preview);
   previewRef.current = preview;
+  const frameAct = (to: (f: Frame) => Frame) => {
+    const why = frameWhy({ copy, format: prefs.format, aspect: prefs.effects.aspect, fill: prefs.effects.fill });
+    if (why) toast(why);
+    else onPrefs({ ...prefs, effects: { ...prefs.effects, frame: to(prefs.effects.frame) } });
+  };
   useImperativeHandle(
     ref,
     () => ({
@@ -366,11 +386,19 @@ export function ExportBar({
       cycleAspect: (dir) => {
         const why = pictureWhy(copy, prefs.format);
         if (why) toast(why);
-        else onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: cycleAspect(prefs.effects.aspect, dir) } });
+        else onPrefs({ ...prefs, effects: withAspect(prefs.effects, cycleAspect(prefs.effects.aspect, dir)) });
       },
       toggleFill: () => {
         if (prefs.effects.aspect == null) toast(NO_ASPECT);
         else onPrefs({ ...prefs, effects: { ...prefs.effects, fill: prefs.effects.fill === "crop" ? "blur" : "crop" } });
+      },
+      nudgeFrame: (dx, dy) => frameAct((f) => nudgeFrame(f, dx * FRAME_STEP, dy * FRAME_STEP)),
+      zoomFrame: (dir) => frameAct((f) => zoomFrame(f, dir * ZOOM_STEP)),
+      resetFrame: () => frameAct(() => FRAME_DEFAULT),
+      toggleFrame: () => {
+        const why = frameWhy({ copy, format: prefs.format, aspect: prefs.effects.aspect, fill: prefs.effects.fill });
+        if (why) toast(why);
+        else onToggleFrame();
       },
       toggleAudioMode: () => {
         const why = tracksWhy(tracks.length, prefs.format === "gif") ?? (tickedCount(tracks.length, ticked) < 2 ? "Needs two or more tracks" : separateWhy(prefs.format));
@@ -392,7 +420,7 @@ export function ExportBar({
       },
     }),
     // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef is read at call time
-    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, reelCount, unavailableTransitions, copy, tracks.length, ticked],
+    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, onToggleFrame, reelCount, unavailableTransitions, copy, tracks.length, ticked],
   );
 
   const setGoal = (v: string) => {
@@ -609,13 +637,13 @@ export function ExportBar({
         <AspectSelect
           aspect={aspect}
           fill={prefs.effects.fill}
-          onAspect={(a) => onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: a } })}
+          onAspect={(a) => onPrefs({ ...prefs, effects: withAspect(prefs.effects, a) })}
           reason={noPicture}
           className="w-25"
           compact
         />
         {aspect != null && !noPicture && !ASPECTS.includes(aspect) && (
-          <AspectCustom aspect={aspect} onAspect={(a) => onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: a } })} reason={noPicture} />
+          <AspectCustom aspect={aspect} onAspect={(a) => onPrefs({ ...prefs, effects: withAspect(prefs.effects, a) })} reason={noPicture} />
         )}
         <Why reason={noPicture} className="w-28">
           <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => onPrefs({ ...prefs, fps: v })} disabled={!!noPicture}>

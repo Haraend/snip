@@ -1,4 +1,5 @@
 import type { AudioMode, AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
+import { clampFrame, cropBox, FRAME_DEFAULT } from "./frame.ts";
 import { speedOf, type Segment, volumeOf } from "./segments.ts";
 import { formatBitrate, formatMB } from "./time.ts";
 
@@ -23,7 +24,7 @@ export const DEFAULT_SETTINGS: ExportSettings = {
   normalize: false,
   container: null,
   audioMode: "mix",
-  effects: { fadeIn: 0, fadeOut: 0, bars: false, pop: false, sharpen: false, aspect: null, fill: "crop" },
+  effects: { fadeIn: 0, fadeOut: 0, bars: false, pop: false, sharpen: false, aspect: null, fill: "crop", frame: FRAME_DEFAULT },
 };
 
 export const DEFAULT_TRANSITION: Transition = { style: "cut", seconds: 0.5, scope: "videos" };
@@ -34,6 +35,7 @@ export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [], tr
 function migrateEffects(raw: unknown): Effects {
   const { vertical, ...rest } = (raw ?? {}) as Record<string, unknown>;
   const e = { ...DEFAULT_SETTINGS.effects, ...rest } as Effects;
+  e.frame = clampFrame(e.frame);
   if ((vertical === "crop" || vertical === "blur") && rest.aspect === undefined) {
     e.aspect = "9:16";
     e.fill = vertical;
@@ -96,6 +98,7 @@ export function effectiveEffects(e: Effects, { copy, tools }: Caps): Effects {
     sharpen: e.sharpen && !no.includes("sharpen"),
     aspect: no.includes("aspect") ? null : validAspect(e.aspect),
     fill: e.fill,
+    frame: clampFrame(e.frame),
   };
 }
 
@@ -116,6 +119,9 @@ export function parseAspect(a: string | null | undefined): { w: number; h: numbe
 /** The aspect if it is usable, else null (source shape). */
 export const validAspect = (a: string | null | undefined): string | null => (parseAspect(a) ? (a as string).replace(/\s+/g, "") : null);
 
+/** The effects with a new shape: the frame keeps its position and goes back to zoom 1. */
+export const withAspect = (e: Effects, aspect: string | null): Effects => ({ ...e, aspect, frame: { ...clampFrame(e.frame), zoom: 1 } });
+
 /** The next (1) or previous (-1) preset shape, wrapping through the source shape; a custom shape steps to the first or last. */
 export function cycleAspect(current: string | null, dir: 1 | -1): string | null {
   const all: (string | null)[] = [null, ...ASPECTS];
@@ -126,12 +132,15 @@ export function cycleAspect(current: string | null, dir: 1 | -1): string | null 
 
 const evenDown = (n: number) => Math.max(2, Math.floor(n / 2 + 1e-6) * 2);
 
-/** The frame after the aspect step. Crop: the largest even box of that shape inside the picture. Blur: the short side stays, the long side is capped at the source's long side. */
-export function aspectFrame(f: { w: number; h: number }, aspect: string | null, fill: Effects["fill"]): { w: number; h: number } {
+/** The frame after the aspect step. Crop: the largest even box of that shape inside the picture, divided by the zoom. Blur: the short side stays, the long side is capped at the source's long side. */
+export function aspectFrame(f: { w: number; h: number }, aspect: string | null, fill: Effects["fill"], zoom = 1): { w: number; h: number } {
   const a = parseAspect(aspect);
   if (!a) return f;
   const r = a.w / a.h;
-  if (fill === "crop") return f.w / f.h > r ? { w: evenDown(f.h * r), h: evenDown(f.h) } : { w: evenDown(f.w), h: evenDown(f.w / r) };
+  if (fill === "crop") {
+    const { w, h } = cropBox({ w: evenDown(f.w), h: evenDown(f.h) }, a, { ...FRAME_DEFAULT, zoom });
+    return { w, h };
+  }
   const short = Math.min(f.w, f.h);
   const long = Math.max(f.w, f.h);
   let w = r >= 1 ? short * r : short;
@@ -143,6 +152,9 @@ export function aspectFrame(f: { w: number; h: number }, aspect: string | null, 
   }
   return { w: evenDown(w), h: evenDown(h) };
 }
+
+/** Whether the picture is cut to the aspect shape by a movable frame: a shape is set, the fill is crop, and the export has a picture to cut. */
+export const frameApplies = (e: Effects, { copy, tools }: Caps, format: Format): boolean => !isAudioFormat(format) && effectiveEffects(e, { copy, tools }).aspect != null && e.fill === "crop";
 
 /** How many effects of the Effects tab are on. The aspect ratio is a picture setting (Video tab, next to crop) and does not count. */
 export const effectCount = (e: Effects): number => (e.fadeIn > 0 ? 1 : 0) + (e.fadeOut > 0 ? 1 : 0) + (e.bars ? 1 : 0) + (e.pop ? 1 : 0) + (e.sharpen ? 1 : 0);
@@ -184,7 +196,7 @@ export function settingsOf(p: ExportSettings): ExportSettings {
   const out: Record<string, unknown> = {};
   for (const k of KEYS) out[k] = p[k];
   const e = { ...DEFAULT_SETTINGS.effects, ...p.effects };
-  out.effects = { fadeIn: e.fadeIn, fadeOut: e.fadeOut, bars: e.bars, pop: e.pop, sharpen: e.sharpen, aspect: e.aspect, fill: e.fill };
+  out.effects = { fadeIn: e.fadeIn, fadeOut: e.fadeOut, bars: e.bars, pop: e.pop, sharpen: e.sharpen, aspect: e.aspect, fill: e.fill, frame: clampFrame(e.frame) };
   return out as unknown as ExportSettings;
 }
 
@@ -281,7 +293,7 @@ export function framedSize(probe: Probe | null | undefined, s: ExportSettings): 
 /** Size of the picture after crop, rotation and the aspect step (what resolution is chosen against). */
 export function outputFrame(probe: Probe | null | undefined, s: ExportSettings): { w: number; h: number } | null {
   const f = framedSize(probe, s);
-  return f && aspectFrame(f, s.effects.aspect, s.effects.fill);
+  return f && aspectFrame(f, s.effects.aspect, s.effects.fill, s.effects.frame.zoom);
 }
 
 export const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);

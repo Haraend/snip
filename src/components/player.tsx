@@ -1,5 +1,6 @@
 import { AudioLines, Camera, Film, FolderOpen, ListPlus, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { CropFrame } from "@/components/crop-frame";
 import { EmptyState } from "@/components/shell";
 import { SegmentStrip } from "@/components/segment-strip";
 import { Timeline } from "@/components/timeline";
@@ -10,7 +11,8 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { toast } from "sonner";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
-import { api, errorText, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
+import { api, errorText, type ExportSettings, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
+import { displaySize, type Frame } from "@/lib/frame";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
 import { activate, activeOf, add, hit, MAX_VOLUME, move, outLength, parseLength, remove, setIn, setLength, setOut, type Segments, setSpeed, setVolume, SPEEDS, speedOf, step, stepSpeed, toggleMute, volumeOf } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
@@ -80,6 +82,8 @@ export function Player({
   onRetry,
   inReel,
   onToggleReel,
+  frameSettings,
+  onFrame,
 }: {
   ref: Ref<PlayerHandle>;
   open: OpenInfo | null;
@@ -98,6 +102,9 @@ export function Player({
   inReel: boolean;
   /** Add the open video to the reel, or remove it. */
   onToggleReel: () => void;
+  /** The export settings while the crop frame is to be drawn, else null. */
+  frameSettings: ExportSettings | null;
+  onFrame: (f: Frame) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const pb = usePlayback(video, open, { status: onStatus, duration: onDuration });
@@ -276,6 +283,7 @@ export function Player({
   useImperativeHandle(ref, () => actions, [actions]);
 
   const ready = status.kind === "ready";
+  const display = useMemo(() => (info ? displaySize(info) : null), [info]);
   const length = Math.max(0, sel.end - sel.start);
   const speed = speedOf(sel);
   const segVolume = volumeOf(sel);
@@ -301,6 +309,7 @@ export function Player({
           onPause={() => setPlaying(false)}
         />
         {still && <img src={fileUrl(still)} alt="" draggable={false} className="pointer-events-none absolute size-full object-contain" />}
+        {ready && display && frameSettings && <CropFrame display={display} settings={frameSettings} onFrame={onFrame} onClick={togglePlay} />}
         {pb.mode === "live" && ready && (
           <span className="pointer-events-none absolute top-2 left-2 rounded-sm bg-overlay px-1 text-2xs text-fg-muted tabular">Preview transcoded · {liveHeight(info)}p</span>
         )}

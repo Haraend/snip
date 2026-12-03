@@ -1278,3 +1278,28 @@ async fn separate_tracks_keep_their_own_sound() {
     assert!((p.duration - 5.5).abs() < 0.3, "{}", p.duration);
     assert_eq!(audio_defaults(&t, &out.output), [1, 0]);
 }
+
+#[tokio::test]
+async fn aspect_frame_position_picks_the_part_that_is_kept() {
+    let Some((t, caps, f)) = setup().await else { return };
+    // Left half red, right half blue: a 1:1 box is one colour at either end.
+    let halves = f.dir.join("halves.mp4");
+    ff(&t.ffmpeg, &[
+        "-f", "lavfi", "-i", "color=red:size=240x240:rate=30:duration=2", "-f", "lavfi", "-i", "color=blue:size=240x240:rate=30:duration=2",
+        "-filter_complex", "[0][1]hstack", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+    ], &halves);
+    for (x, want) in [(0.0, 0), (1.0, 2)] {
+        let mut o = opts(0.0, 1.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects = plan::Effects { aspect: plan::Aspect::parse("1:1").ok(), frame: plan::Frame { x, ..plan::Frame::default() }, ..plan::Effects::default() };
+        let (out, p, _) = export(&t, &caps, &halves, o, &format!("frame-x{x}")).await.unwrap();
+        let v = p.video.unwrap();
+        assert_eq!((v.width, v.height), (240, 240));
+        assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, 0.5)), want, "x {x}");
+    }
+    // Zoomed to half, in the right corner: still blue, 120 px.
+    let mut o = opts(0.0, 1.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    o.effects = plan::Effects { aspect: plan::Aspect::parse("1:1").ok(), frame: plan::Frame { x: 1.0, y: 1.0, zoom: 2.0 }, ..plan::Effects::default() };
+    let (out, p, _) = export(&t, &caps, &halves, o, "frame-zoom").await.unwrap();
+    assert_eq!((p.video.as_ref().unwrap().width, p.video.unwrap().height), (120, 120));
+    assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, 0.5)), 2);
+}
