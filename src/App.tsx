@@ -20,7 +20,8 @@ import {
   type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
 import { isInside } from "@/lib/clip-tree";
-import { fit, full, type Segments } from "@/lib/segments";
+import * as R from "@/lib/reel";
+import { activate, activeOf, fit, full, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -65,6 +66,10 @@ export default function App() {
   const [prefs, setPrefsState] = useState<ExportPrefs>(DEFAULT_PREFS);
   const [dragging, setDragging] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
+  const [reel, setReel] = useState<R.Reel>(R.empty);
+  const [missing, setMissing] = useState<string[]>([]);
+  const reelRef = useRef(reel);
+  const pendingRange = useRef<{ path: string; start: number; end: number } | null>(null);
   const player = useRef<PlayerHandle>(null);
   const exporter = useRef<ExportHandle>(null);
   const mediaRef = useRef(opened);
@@ -253,6 +258,109 @@ export default function App() {
     };
   }, []);
 
+  // ---------- reel ----------
+
+  const commitReel = useCallback((next: R.Reel) => {
+    reelRef.current = next;
+    setReel(next);
+  }, []);
+
+  const addToReel = useCallback(
+    (all: boolean) => {
+      const o = mediaRef.current;
+      if (!o || durationRef.current <= 0) return;
+      const ranges = all ? segs.list : [activeOf(segs)];
+      const source = durationRef.current;
+      const items = ranges.map((x) => {
+        const piece = { input: o.path, name: o.name, start: x.start, end: x.end, source, thumb: null };
+        return { ...piece, thumb: frames[R.thumbIndex({ ...piece, id: 0 })] ?? null };
+      });
+      const next = R.add(reelRef.current, items);
+      commitReel(next);
+      toast(`Reel: ${next.list.length} ${next.list.length === 1 ? "piece" : "pieces"}`, { duration: 1500 });
+    },
+    [segs, frames, commitReel],
+  );
+
+  /** Show a piece's range in its source video as the only segment. */
+  const showRange = useCallback(
+    (x: R.ReelPiece) => {
+      if (mediaRef.current?.path === x.input) {
+        const end = durationRef.current > 0 ? Math.min(x.end, durationRef.current) : x.end;
+        setSegs((s) => {
+          const k = s.list.findIndex((y) => y.start === x.start && y.end === x.end);
+          return k >= 0 ? activate(s, k) : { list: [{ start: x.start, end }], active: 0 };
+        });
+        player.current?.seekTo(x.start);
+        return;
+      }
+      pendingRange.current = { path: x.input, start: x.start, end: x.end };
+      void openFile(x.input);
+    },
+    [openFile],
+  );
+  const selectPiece = useCallback(
+    (i: number) => {
+      const next = R.select(reelRef.current, i);
+      commitReel(next);
+      const x = next.list[i];
+      if (x) showRange(x);
+    },
+    [commitReel, showRange],
+  );
+  const updatePiece = useCallback(() => {
+    const x = reelRef.current.list[reelRef.current.selected];
+    if (!x || mediaRef.current?.path !== x.input) return;
+    const a = activeOf(segs);
+    commitReel(R.update(reelRef.current, { start: a.start, end: a.end }));
+  }, [segs, commitReel]);
+  const reelKeys = useRef({ add: addToReel, select: selectPiece, update: updatePiece });
+  reelKeys.current = { add: addToReel, select: selectPiece, update: updatePiece };
+
+  // A piece opened from the reel shows its range once the video's length is known.
+  useEffect(() => {
+    const r = pendingRange.current;
+    if (!r || !opened || opened.path !== r.path || duration <= 0 || status.kind !== "ready") return;
+    pendingRange.current = null;
+    setSegs({ list: [{ start: Math.min(r.start, duration), end: Math.min(r.end, duration) }], active: 0 });
+    player.current?.seekTo(r.start);
+  }, [opened, duration, status.kind]);
+
+  // Thumbnails come from the filmstrip of the video that is open.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reelRef holds the current reel
+  useEffect(() => {
+    if (!opened) return;
+    let next = reelRef.current;
+    for (const x of next.list) {
+      const f = !x.thumb && x.input === opened.path ? frames[R.thumbIndex(x)] : null;
+      if (f) next = R.setThumb(next, x.id, f);
+    }
+    if (next !== reelRef.current) commitReel(next);
+  }, [frames, reel.list, opened, commitReel]);
+
+  // Pieces whose file is gone are flagged: now, and whenever the window is focused.
+  const inputs = useMemo(() => [...new Set(reel.list.map((x) => x.input))], [reel.list]);
+  const inputsKey = inputs.join("\n");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `inputs` follows `inputsKey`; adding a piece checks again
+  useEffect(() => {
+    if (inputs.length === 0) {
+      setMissing((m) => (m.length ? [] : m));
+      return;
+    }
+    let stale = false;
+    const check = () =>
+      api
+        .missingFiles(inputs)
+        .then((m) => !stale && setMissing((prev) => (prev.length === m.length && prev.every((x, i) => x === m[i]) ? prev : m)))
+        .catch(() => {});
+    void check();
+    window.addEventListener("focus", check);
+    return () => {
+      stale = true;
+      window.removeEventListener("focus", check);
+    };
+  }, [inputsKey, reel.list.length]);
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -279,6 +387,31 @@ export default function App() {
         exporter.current?.copyResult();
         return;
       }
+      if (mod && e.shiftKey && (e.key === "r" || e.key === "R")) {
+        e.preventDefault();
+        exporter.current?.startReel();
+        return;
+      }
+      if (e.altKey && !mod && !isTyping(e.target) && view === "player") {
+        const r = reelRef.current;
+        const keys = reelKeys.current;
+        const acts: Record<string, () => void> = {
+          ArrowLeft: () => commitReel(R.shift(r, -1)),
+          ArrowRight: () => commitReel(R.shift(r, 1)),
+          Delete: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
+          Backspace: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
+          BracketLeft: () => keys.select(R.step(r, -1).selected),
+          BracketRight: () => keys.select(R.step(r, 1).selected),
+          KeyU: keys.update,
+          KeyC: () => exporter.current?.toggleFade(),
+        };
+        const fn = r.list.length > 0 ? acts[e.code] : undefined;
+        if (fn) {
+          e.preventDefault();
+          fn();
+        }
+        return;
+      }
       if (mod || e.altKey || isTyping(e.target) || view !== "player") return;
       const p = player.current;
       if (!p) return;
@@ -303,6 +436,8 @@ export default function App() {
         Backspace: () => p.removeSegment(),
         "[": () => p.prevSegment(),
         "]": () => p.nextSegment(),
+        r: () => reelKeys.current.add(false),
+        R: () => reelKeys.current.add(true),
         "?": () => setShortcuts(true),
       };
       const fn = handled[k];
@@ -313,7 +448,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pickFile, view]);
+  }, [pickFile, view, commitReel]);
 
   // ---------- sidebar ----------
 
@@ -490,6 +625,7 @@ export default function App() {
               onStatus={setStatus}
               onOpen={() => void pickFile()}
               onRetry={() => lastPath && void openFile(lastPath)}
+              onAddReel={addToReel}
             />
             <ExportBar
               ref={exporter}
@@ -505,6 +641,14 @@ export default function App() {
               onExportDir={(dir) => info && saveSettings({ ...info.settings, outputDir: dir }).catch((e) => toast.error(errorText(e)))}
               ready={!!media}
               onExported={onExported}
+              reel={reel}
+              missing={missing}
+              canUpdate={!!opened && reel.list[reel.selected]?.input === opened.path}
+              onSelectPiece={selectPiece}
+              onRemovePiece={(i) => commitReel(R.remove(reelRef.current, i))}
+              onMovePiece={(from, to) => commitReel(R.move(reelRef.current, from, to))}
+              onUpdatePiece={updatePiece}
+              onClearReel={() => commitReel(R.clear(reelRef.current))}
             />
           </div>
         </div>

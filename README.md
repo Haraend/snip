@@ -9,6 +9,7 @@ A video player that trims and compresses clips: open a clip, set in and out, Exp
 - **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s.
 - **Segments**: a video holds a list of segments (ranges, in time order, never overlapping), one of them active. The timeline draws all of them; the active one has the handles. With two or more, a strip under the timeline lists them (number, start–end, length, remove). Add one at the playhead (inside a segment it splits that one), delete the active one (never the last), step to the previous or next, or click one on the timeline. Opening another file resets to one full-length segment.
 - **Export**: a strip under the timeline with preset, goal, format, resolution, frame rate and audio tracks, a gear button for all export settings, and a live summary (`1280×720 · 60 fps · 3.8 Mbps · ≈ 9.6 MB`).
+- **Reel**: pieces of different videos that export as one. `R` adds the active segment of the open video, `Shift+R` all its segments (or use the button next to the segment controls); a toast shows the piece count. Once the reel has a piece, a strip above the export bar shows the piece count, the live summary of the reel export (`1280×720 · 30 fps · 3.8 Mbps · ≈ 9.6 MB · 0:42`), a **Crossfade** switch, **Clear** and **Export reel**. Each piece shows a frame, its source name and length. Clicking a piece selects it and opens its source with the range as the only segment, so it can be re-trimmed; **Update piece** (`Alt+U`) then copies the current segment into it. Drag pieces or use `Alt+←/→` to reorder. The reel lives in memory: closing Snip or **Clear** discards it. The main button reads **Export clip** while the reel has pieces and still exports the open video; **Export reel** (`Ctrl/Cmd+Shift+R`) uses the same export settings as a join, the size goal covers the whole reel, and the file is named `reel` (numbered when taken). A piece whose source file is gone is flagged and blocks the export.
 - **After an export** the file is copied to the clipboard unless that is turned off in Settings (CF_HDROP on Windows, file URL on macOS, `text/uri-list` + `x-special/gnome-copied-files` on X11). The result row has Copy file, Show in folder and Open.
 
 Files open from a command-line argument (which is what a double-click does), a second launch (forwarded to the running window), macOS "Open with", drag and drop, Ctrl/Cmd+O or the Open button. The installers register Snip as an "Open with" handler for mp4, m4v, mkv, mov, webm, avi, ts/mts/m2ts, flv and wmv.
@@ -28,6 +29,15 @@ Files open from a command-line argument (which is what a double-click does), a s
 | Delete, Backspace | Delete the active segment |
 | [ / ] | Previous / next segment (the playhead goes to its start) |
 | M | Mute |
+| R | Add the active segment to the reel |
+| Shift+R | Add all segments to the reel |
+| Ctrl/Cmd+Shift+R | Export the reel |
+| Alt+← / Alt+→ | Move the selected piece earlier / later |
+| Alt+[ / Alt+] | Previous / next piece (opens its source) |
+| Alt+U | Update the piece from the current segment |
+| Alt+C | Crossfade on / off |
+| Alt+Delete, Alt+Backspace | Remove the selected piece |
+| Alt+Shift+Delete | Clear the reel |
 | Ctrl/Cmd+O | Open a file |
 | Ctrl/Cmd+E | Export |
 | Ctrl/Cmd+J | Separate files / one file (two or more segments) |
@@ -49,6 +59,14 @@ Shortcuts are ignored while a text field has focus.
 - **Several segments**: *Separate files* (default) makes one output per segment, one after another as a single cancellable job (`2 / 5` and the current file's percent). They are named `<name>-1`, `<name>-2`, … and never overwrite; the size goal applies to each file. A failure names the file and keeps the ones already made; cancelling keeps the finished ones and removes the partial one. The result lists every file and **Copy all** puts them all on the clipboard (done automatically when the clipboard setting is on). *One file* joins the segments back to back in time order and encodes once; the size goal applies to the whole. The summary shows each file's estimate (the count and the largest when there are more than three) or the total.
 - **Joins** (pieces from one or more files): every piece is brought to one size, frame rate, pixel format and audio layout (the export settings, or the first piece's when they say Source or Auto); a piece of another aspect ratio is letterboxed, not stretched; a piece without audio is silent; then the concat filter joins them and the result is encoded once. Formats, rate modes, passes, speed, audio tracks, rotate, flip, crop and GPU with CPU fallback work as for one clip. GIF and copying the audio codec are disabled for joins, and crop needs pieces of one size. With *Original quality*, each piece is stream-copied to a temp file and the files are concatenated without re-encoding (the pieces need the same codecs, size and audio); cuts start at the keyframe before each in point.
 - Exports go to `<Videos>/Snip` (changeable) as `<name>-clip.<ext>`. The name is editable, and existing files are never overwritten (`-2`, `-3`…). Partial files never appear there: work happens in the cache folder, and cancelling removes everything.
+
+## Crossfade
+
+Off by default; the switch and its length (0.5 s by default, saved with the export settings) are in the reel strip. Consecutive pieces overlap by the length: video with `xfade`, audio with `acrossfade`, so the reel lasts the sum of its pieces minus (pieces − 1) × length. The size goal and the shown length use that total; two-pass encoding works as for any join.
+
+- Not available with *Original quality* (it needs re-encoding).
+- Not available while a piece is shorter than twice the length; the strip names the piece.
+- A piece without audio fades through silence.
 
 ## Export settings
 
@@ -113,6 +131,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored download_every_plat
 - Clips sorted by length keep unknown durations last until the background probe finishes.
 - No timeline zoom and no audio waveform. On long recordings, use the hover preview and the frame-step keys.
 - Dragging the exported file out of the window into another app isn't supported (`tauri-plugin-drag` needs an older Tauri). Use Copy file and paste instead.
+- A reel exports every audio track of each piece's file, mixed; the audio track choice in the bar applies to the open video only.
 - Stream copy cuts start at a keyframe, so they can begin a little before the in point. This applies to every piece of a stream-copy join.
 - Only the first video stream is exported; subtitles and data streams are dropped.
 - The Linux clipboard support is X11 only. Pasting into native Wayland apps depends on XWayland clipboard sync.

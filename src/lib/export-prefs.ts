@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: ExportSettings = {
   container: null,
 };
 
-export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [] };
+export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [], reelFade: { on: false, seconds: 0.5 } };
 
 const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof ExportSettings)[];
 

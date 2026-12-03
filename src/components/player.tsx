@@ -1,4 +1,4 @@
-import { Film, FolderOpen, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
+import { Film, FolderOpen, ListPlus, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/shell";
 import { SegmentStrip } from "@/components/segment-strip";
@@ -28,6 +28,7 @@ export interface PlayerHandle {
   removeSegment(): void;
   prevSegment(): void;
   nextSegment(): void;
+  seekTo(seconds: number): void;
 }
 
 export type { PlayerStatus };
@@ -59,6 +60,7 @@ export function Player({
   onStatus,
   onOpen,
   onRetry,
+  onAddReel,
 }: {
   ref: Ref<PlayerHandle>;
   open: OpenInfo | null;
@@ -74,6 +76,8 @@ export function Player({
   onStatus: (s: PlayerStatus) => void;
   onOpen: () => void;
   onRetry: () => void;
+  /** Add the active segment (or all of them) to the reel. */
+  onAddReel: (all: boolean) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const pb = usePlayback(video, open, { status: onStatus, duration: onDuration });
@@ -197,6 +201,7 @@ export function Player({
       removeSegment: () => onSegments(remove(segRef.current)),
       prevSegment: () => goTo(step(segRef.current, -1)),
       nextSegment: () => goTo(step(segRef.current, 1)),
+      seekTo: seek,
       jumpIn: () => seek(selRef.current.start),
       jumpOut: () => seek(selRef.current.end),
       toggleMute: () => setVol((v) => ({ ...v, muted: !v.muted })),
@@ -356,6 +361,11 @@ export function Player({
             <Tooltip label={<>Add segment at playhead <Kbd>N</Kbd></>}>
               <Button variant="ghost" size="icon" aria-label="Add segment" disabled={!ready} onClick={() => actions.addSegment()}>
                 <Plus />
+              </Button>
+            </Tooltip>
+            <Tooltip label={<>Add to reel <Kbd>R</Kbd> · all segments <Kbd>Shift</Kbd> <Kbd>R</Kbd></>}>
+              <Button variant="ghost" size="icon" aria-label="Add to reel" disabled={!ready} onClick={(e) => onAddReel(e.shiftKey)}>
+                <ListPlus />
               </Button>
             </Tooltip>
             <Tooltip label="Play selection on a loop">

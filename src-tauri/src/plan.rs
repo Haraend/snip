@@ -198,6 +198,8 @@ pub struct ExportOptions {
     pub normalize: bool,
     /// Overrides the format's container.
     pub container: Option<Container>,
+    /// Joins only: seconds of crossfade between consecutive pieces; 0 is a hard cut.
+    pub crossfade: f64,
     /// Internal: GIF size-goal retries step the size down.
     #[serde(skip)]
     pub gif_step: u32,
@@ -229,6 +231,7 @@ impl Default for ExportOptions {
             gain_db: 0.0,
             normalize: false,
             container: None,
+            crossfade: 0.0,
             gif_step: 0,
         }
     }
@@ -995,8 +998,9 @@ fn join_audio_map(j: &Join, o: &ExportOptions) -> Option<AudioMap> {
 }
 
 /// Per-piece picture chains (`pre` first, then the common frame rate and size with letterboxing)
-/// and the concat of them into `[v]`.
-fn join_video_graph(n: usize, pre: &[String], fps: f64, (w, h): (u32, u32)) -> String {
+/// and the join of them into `[v]`: a concat, or with `fade` > 0 a chain of crossfades.
+fn join_video_graph(pieces: &[Piece], pre: &[String], fps: f64, (w, h): (u32, u32), fade: f64) -> String {
+    let n = pieces.len();
     let pre = if pre.is_empty() { String::new() } else { format!("{},", pre.join(",")) };
     let mut g: Vec<String> = (0..n)
         .map(|i| {
@@ -1006,14 +1010,25 @@ fn join_video_graph(n: usize, pre: &[String], fps: f64, (w, h): (u32, u32)) -> S
             )
         })
         .collect();
-    let ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
-    g.push(format!("{ins}concat=n={n}:v=1:a=0[v]"));
+    if fade > 0.0 {
+        // Each fade starts `fade` before the end of what has been joined so far.
+        let mut joined = pieces[0].length();
+        for (i, pc) in pieces.iter().enumerate().skip(1) {
+            let from = if i == 1 { "[v0]".to_string() } else { format!("[x{}]", i - 1) };
+            let to = if i == n - 1 { "[v]".to_string() } else { format!("[x{i}]") };
+            g.push(format!("{from}[v{i}]xfade=transition=fade:duration={fade:.3}:offset={:.3}{to}", joined - fade));
+            joined += pc.length() - fade;
+        }
+    } else {
+        let ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
+        g.push(format!("{ins}concat=n={n}:v=1:a=0[v]"));
+    }
     g.join(";")
 }
 
 /// Per-piece audio (the ticked tracks mixed, 48 kHz, one layout, exactly the piece's length,
 /// silence when the piece has none), concatenated, then gain/normalisation, into `[a]`.
-fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[String]) -> String {
+fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[String], fade: f64) -> String {
     let layout = if mono { "mono" } else { "stereo" };
     let fmt = format!("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts={layout}");
     let mut g: Vec<String> = pieces
@@ -1033,12 +1048,19 @@ fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[S
             }
         })
         .collect();
-    let ins: String = (0..pieces.len()).map(|i| format!("[a{i}]")).collect();
     let n = pieces.len();
-    if af.is_empty() {
-        g.push(format!("{ins}concat=n={n}:v=0:a=1[a]"));
+    let last = if af.is_empty() { "[a]" } else { "[ac]" };
+    if fade > 0.0 {
+        for i in 1..n {
+            let from = if i == 1 { "[a0]".to_string() } else { format!("[y{}]", i - 1) };
+            let to = if i == n - 1 { last.to_string() } else { format!("[y{i}]") };
+            g.push(format!("{from}[a{i}]acrossfade=d={fade:.3}:c1=tri:c2=tri{to}"));
+        }
     } else {
-        g.push(format!("{ins}concat=n={n}:v=0:a=1[ac]"));
+        let ins: String = (0..n).map(|i| format!("[a{i}]")).collect();
+        g.push(format!("{ins}concat=n={n}:v=0:a=1{last}"));
+    }
+    if !af.is_empty() {
         g.push(format!("[ac]{}[a]", af.join(",")));
     }
     g.join(";")
@@ -1080,9 +1102,18 @@ fn build_copy_join(j: &Join, o: &ExportOptions, caps: &Caps, length: f64) -> Res
     Ok(plan)
 }
 
+/// The crossfade in effect: only a join has one.
+fn fade_of(join: &Option<Join>, o: &ExportOptions) -> f64 {
+    if join.is_some() && o.crossfade.is_finite() { o.crossfade.max(0.0) } else { 0.0 }
+}
+
 fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) -> Result<Plan, String> {
+    let fade = fade_of(&join, o);
     let length = match &join {
         Some(j) => {
+            if fade > 0.0 && o.goal == Goal::Copy {
+                return Err("Crossfade needs re-encoding".into());
+            }
             let mut total = 0.0;
             for (i, (pc, pr)) in j.pieces.iter().zip(j.probes).enumerate() {
                 if !(pc.start.is_finite() && pc.end.is_finite()) || pc.start < 0.0 {
@@ -1094,9 +1125,12 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 if pc.length() < 0.04 {
                     return Err(format!("Piece {} is too short", i + 1));
                 }
+                if pc.length() < 2.0 * fade {
+                    return Err(format!("Piece {} is shorter than 2 × {fade} s", i + 1));
+                }
                 total += pc.length();
             }
-            total
+            total - (j.pieces.len() - 1) as f64 * fade
         }
         None => {
             if !(o.start.is_finite() && o.end.is_finite()) || o.start < 0.0 {
@@ -1119,7 +1153,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
     let join_ag = match (&join, &amap) {
         (Some(j), Some(a)) => {
             let mono = o.channels == Channels::Mono || (o.channels == Channels::Auto && a.channels == 1);
-            Some(join_audio_graph(j.pieces, &join_tracks(j, o), mono, &audio_filters(o)))
+            Some(join_audio_graph(j.pieces, &join_tracks(j, o), mono, &audio_filters(o), fade_of(&join, o)))
         }
         _ => None,
     };
@@ -1480,7 +1514,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         (disp.0 / 2 * 2, disp.1 / 2 * 2)
     };
     if let Some(j) = &join {
-        plan.video_graph = Some(join_video_graph(j.pieces.len(), &pre, fps, out));
+        plan.video_graph = Some(join_video_graph(j.pieces, &pre, fps, out, fade_of(&join, o)));
         plan.vmap = Some("[v]".into());
     } else if chain.is_empty() {
         plan.vmap = Some("0:v:0".into());
@@ -2138,6 +2172,88 @@ mod tests {
         let single = build(&p, &opts(0.0, 9.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
         assert_eq!(plan.summary.video_kbps, single.summary.video_kbps);
         assert_eq!(plan.command_line(Path::new("x"), Path::new("out.mp4")).matches("ffmpeg ").count(), 2);
+    }
+
+    #[test]
+    fn crossfade_of_two_pieces_and_its_length() {
+        let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
+        let pieces = [piece("a.mp4", 1.0, 5.0), piece("b.mp4", 10.0, 15.0)];
+        let mut o = opts(0.0, 0.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        let hard = join(&pieces, &[&p, &p], &o).unwrap();
+        o.crossfade = 0.5;
+        let plan = join(&pieces, &[&p, &p], &o).unwrap();
+        assert_eq!((hard.length, plan.length, plan.summary.length), (9.0, 8.5, 8.5));
+        let runs = jargv(&plan);
+        // Two-pass: the first pass is the picture only, with the same fade.
+        assert_eq!(runs.len(), 2);
+        let g1 = graph_of(&runs[0]);
+        assert!(g1.contains("[v0][v1]xfade=transition=fade:duration=0.500:offset=3.500[v]") && !g1.contains("acrossfade") && !g1.contains("concat"), "{g1}");
+        let g2 = graph_of(&runs[1]);
+        assert!(g2.contains("[v0][v1]xfade=transition=fade:duration=0.500:offset=3.500[v]"), "{g2}");
+        assert!(g2.contains("[a0][a1]acrossfade=d=0.500:c1=tri:c2=tri[a]") && !g2.contains("concat"), "{g2}");
+        // Inputs are still cut to their own lengths.
+        assert!(runs[0].contains("-ss 1.000 -t 4.000 -i a.mp4 -ss 10.000 -t 5.000 -i b.mp4"), "{}", runs[0]);
+        // The size goal covers the shorter result: same bitrate as one clip of that length.
+        let single = build(&p, &opts(0.0, 8.5, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
+        assert_eq!(plan.summary.video_kbps, single.summary.video_kbps);
+        assert!(plan.summary.estimated_bytes.unwrap() <= 10_000_000);
+    }
+
+    #[test]
+    fn crossfade_of_three_mixed_pieces_chains_the_offsets() {
+        let a = clip(60.0, 1920, 1080, 60.0, vec![track("aac", 2)]);
+        let b = clip(30.0, 1280, 720, 24.0, vec![]);
+        let c = clip(20.0, 1080, 1920, 30.0, vec![track("opus", 1)]);
+        let pieces = [piece("a.mp4", 0.0, 5.0), piece("b.mkv", 2.0, 6.0), piece("c.mp4", 0.0, 3.0)];
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::High }, Format::Mp4H264);
+        o.crossfade = 1.0;
+        let plan = join(&pieces, &[&a, &b, &c], &o).unwrap();
+        assert_eq!(plan.length, 10.0);
+        let runs = jargv(&plan);
+        assert_eq!(runs.len(), 1);
+        let g = graph_of(&runs[0]);
+        // First fade 1 s before the end of piece 1; the second 1 s before the end of the 8 s joined so far.
+        assert!(g.contains("[v0][v1]xfade=transition=fade:duration=1.000:offset=4.000[x1];[x1][v2]xfade=transition=fade:duration=1.000:offset=7.000[v]"), "{g}");
+        assert!(g.contains("[a0][a1]acrossfade=d=1.000:c1=tri:c2=tri[y1];[y1][a2]acrossfade=d=1.000:c1=tri:c2=tri[a]"), "{g}");
+        // Every piece is still brought to one size and rate first; the silent piece is silent.
+        assert!(g.contains("[2:v:0]fps=60,scale=1920:1080") && g.contains("anullsrc=r=48000:cl=stereo,atrim=duration=4.000"), "{g}");
+        // Gain goes after the last fade.
+        o.gain_db = 3.0;
+        let g = jargv(&join(&pieces, &[&a, &b, &c], &o).unwrap()).remove(0);
+        assert!(graph_of(&g).contains("[y1][a2]acrossfade=d=1.000:c1=tri:c2=tri[ac];[ac]volume=3dB[a]"), "{g}");
+    }
+
+    #[test]
+    fn crossfade_without_any_audio_has_no_audio_graph() {
+        let v = clip(30.0, 1280, 720, 30.0, vec![]);
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+        o.crossfade = 0.5;
+        let plan = join(&[piece("a.mp4", 0.0, 3.0), piece("b.mp4", 0.0, 3.0)], &[&v, &v], &o).unwrap();
+        let g = jargv(&plan).remove(0);
+        assert!(g.contains("xfade") && !g.contains("acrossfade") && g.contains("-an"), "{g}");
+        assert_eq!(plan.length, 5.5);
+    }
+
+    #[test]
+    fn crossfade_rejections() {
+        let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
+        let mut o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+        o.crossfade = 0.5;
+        let two = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        assert_eq!(join(&two, &[&p, &p], &o).unwrap_err(), "Crossfade needs re-encoding");
+        o.goal = Goal::Size { mb: 10.0 };
+        // A piece shorter than twice the fade names itself.
+        let short = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 0.9), piece("c.mp4", 0.0, 4.0)];
+        let e = join(&short, &[&p, &p, &p], &o).unwrap_err();
+        assert!(e.starts_with("Piece 2 is shorter than 2 × 0.5"), "{e}");
+        // Exactly twice the fade is fine.
+        assert!(join(&[piece("a.mp4", 0.0, 1.0), piece("b.mp4", 0.0, 1.0)], &[&p, &p], &o).is_ok());
+        // One piece has nothing to fade into: no limit and no change.
+        let one = join(&[piece("a.mp4", 0.0, 0.5)], &[&p], &o).unwrap();
+        assert_eq!(one.length, 0.5);
+        // Off means a hard cut, whatever the length.
+        o.crossfade = 0.0;
+        assert_eq!(join(&short, &[&p, &p, &p], &o).unwrap().length, 8.9);
     }
 
     #[test]

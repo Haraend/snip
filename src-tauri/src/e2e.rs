@@ -736,3 +736,61 @@ async fn cancelling_a_join_or_a_batch_cleans_up() {
     assert!(!work.exists());
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
 }
+
+/// Samples of the first audio stream decoded to 8 kHz mono.
+fn audio_samples(ffmpeg: &Path, file: &Path) -> Vec<i16> {
+    let o = std::process::Command::new(ffmpeg).args(["-v", "error", "-i"]).arg(file).args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]).output().unwrap();
+    o.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect()
+}
+
+#[tokio::test]
+async fn crossfaded_reel_of_two_files_blends_and_is_shorter_by_the_overlaps() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let (colors, yellow) = (probe::probe(&t.ffprobe, &f.colors).await.unwrap(), probe::probe(&t.ffprobe, &f.yellow).await.unwrap());
+    // Red (3 s) -> yellow (3 s, 320x240, no audio) -> blue (3 s), 1 s fades: 9 - 2 = 7 s.
+    let pieces = [piece(&f.colors, 0.5, 3.5), piece(&f.yellow, 0.0, 3.0), piece(&f.colors, 8.5, 11.5)];
+    let probes = [colors.clone(), yellow, colors];
+    for (name, goal, limit) in [("fade", Goal::Quality { level: Level::Medium }, None), ("fade-small", Goal::Size { mb: 0.4 }, Some(400_000))] {
+        let out_dir = f.dir.join(name);
+        let work = f.dir.join(format!("work-{name}"));
+        let mut o = opts(0.0, 0.0, goal, Format::Mp4H264);
+        o.crossfade = 1.0;
+        let plan = plan::build_join(&pieces, &probes.iter().collect::<Vec<_>>(), &o, &caps).unwrap();
+        assert!((plan.length - 7.0).abs() < 1e-9);
+        let (_tx, rx) = watch::channel(false);
+        let out = export::run_join(&t.ffmpeg, &caps, &pieces, &probes, &o, &out_dir, "reel", &work, rx, &mut |_| {}).await.unwrap();
+        assert!(!work.exists(), "{name}: work dir left behind");
+        if let Some(l) = limit {
+            assert!(out.size <= l, "{name}: {} bytes", out.size);
+        }
+        let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+        assert!((p.duration - 7.0).abs() < 0.25, "{name}: {}", p.duration);
+        assert_eq!(p.audio.len(), 1);
+        let samples = audio_samples(&t.ffmpeg, &out.output);
+        assert!((samples.len() as f64 / 8000.0 - 7.0).abs() < 0.3, "{name}: audio {} s", samples.len() as f64 / 8000.0);
+        // Away from the fades the pieces are themselves; in the middle of a fade both show.
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 1.0, false)), 0, "{name}");
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 3.5, false)), 3, "{name}");
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 6.0, false)), 2, "{name}");
+        let [r, g, b] = pixel_at(&t.ffmpeg, &out.output, 2.5, false).map(|x| x as i32);
+        assert!(r > 180 && (70..200).contains(&g) && b < 70, "{name}: red/yellow blend expected, got {r} {g} {b}");
+        let [r, g, b] = pixel_at(&t.ffmpeg, &out.output, 4.5, false).map(|x| x as i32);
+        assert!([r, g, b].iter().all(|c| (70..190).contains(c)), "{name}: yellow/blue blend expected, got {r} {g} {b}");
+        // The first piece's tone (440 Hz) is audible at the start, the last (1760 Hz) at the end.
+        let crossings = |from: usize| samples[from..from + 4000].windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        assert!(crossings(4000) < crossings(samples.len() - 4400), "{name}: tone order");
+    }
+}
+
+#[tokio::test]
+async fn crossfade_is_refused_for_stream_copy_and_short_pieces() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probes = vec![probe::probe(&t.ffprobe, &f.colors).await.unwrap(); 2];
+    let refs: Vec<&Probe> = probes.iter().collect();
+    let mut o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+    o.crossfade = 0.5;
+    let pieces = [piece(&f.colors, 0.0, 3.0), piece(&f.colors, 5.0, 8.0)];
+    assert!(plan::build_join(&pieces, &refs, &o, &caps).unwrap_err().contains("re-encoding"));
+    o.goal = Goal::Quality { level: Level::Low };
+    assert!(plan::build_join(&[piece(&f.colors, 0.0, 3.0), piece(&f.colors, 5.0, 5.8)], &refs, &o, &caps).unwrap_err().contains("Piece 2"));
+}
