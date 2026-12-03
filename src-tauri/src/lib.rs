@@ -839,6 +839,12 @@ async fn start_join(app: AppHandle, state: State<'_, AppState>, pieces: Vec<plan
     launch(app, &state, Job::Join { pieces, probes }, options, name).await
 }
 
+/// Which of `paths` no longer exist.
+#[tauri::command]
+fn missing_files(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|p| !Path::new(p).is_file()).collect()
+}
+
 /// One output per range of `path`, named `<name>-1`, `<name>-2`, …
 #[tauri::command]
 async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, options: ExportOptions, name: String) -> Res<String> {
@@ -1021,6 +1027,7 @@ pub fn run() {
             plan_segments,
             plan_join,
             plan_files,
+            missing_files,
             start_export,
             start_join,
             start_segments,

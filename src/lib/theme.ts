@@ -17,8 +17,25 @@ export function applyTheme(pref: ThemePref = getThemePref()) {
   document.documentElement.dataset.theme = resolve(pref);
 }
 
+const CHANGED = "theme-pref";
+
+/** System -> dark -> light -> system; every useTheme follows. */
+export function cycleTheme() {
+  const next: Record<ThemePref, ThemePref> = { system: "dark", dark: "light", light: "system" };
+  const pref = next[getThemePref()];
+  if (pref === "system") localStorage.removeItem(KEY);
+  else localStorage.setItem(KEY, pref);
+  applyTheme(pref);
+  window.dispatchEvent(new Event(CHANGED));
+}
+
 export function useTheme() {
   const [pref, setPref] = useState<ThemePref>(getThemePref);
+  useEffect(() => {
+    const sync = () => setPref(getThemePref());
+    window.addEventListener(CHANGED, sync);
+    return () => window.removeEventListener(CHANGED, sync);
+  }, []);
   useEffect(() => {
     if (pref === "system") localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, pref);

@@ -50,6 +50,20 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
     ],
   },
   {
+    title: "Reel",
+    items: [
+      [[["R"]], "Add the active segment"],
+      [[["Shift", "R"]], "Add all segments"],
+      [[[mod, "Shift", "R"]], "Export the reel"],
+      [[["Alt", "←"], ["Alt", "→"]], "Move the piece earlier / later"],
+      [[["Alt", "["], ["Alt", "]"]], "Previous / next piece"],
+      [[["Alt", "U"]], "Update the piece from the segment"],
+      [[["Alt", "C"]], "Crossfade on / off"],
+      [[["Alt", "Delete"]], "Remove the piece"],
+      [[["Alt", "Shift", "Delete"]], "Clear the reel"],
+    ],
+  },
+  {
     title: "Clip list",
     items: [
       [[[mod, "B"]], "Show / hide the list"],
@@ -78,6 +92,8 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
       [[[mod, "1…9"]], "Go to a pinned folder"],
       [[[mod, "0"]], "Go to Exports"],
       [[[mod, "Shift", ","]], "Settings"],
+      [[[mod, "Shift", "P"]], "Pin / unpin the folder"],
+      [[[mod, "Shift", "T"]], "Theme: system / dark / light"],
       [[["?"]], "This list"],
     ],
   },

@@ -51,6 +51,8 @@ export interface SavedPreset {
 /** Saved between sessions (no selection). */
 export interface ExportPrefs extends ExportSettings {
   presets: SavedPreset[];
+  /** Reel crossfade: the switch and its length in seconds. */
+  reelFade: { on: boolean; seconds: number };
 }
 
 /** One range of one input file; a join concatenates a list of these in order. */
@@ -63,9 +65,11 @@ export interface Piece {
 export interface ExportOptions extends ExportSettings {
   start: number;
   end: number;
-  /** Audio tracks to include; empty is none. */
-  audio: number[];
+  /** Audio tracks to include; empty is none, null is all. */
+  audio: number[] | null;
   gpu: boolean;
+  /** Joins: seconds of crossfade between pieces; 0 or absent is a hard cut. */
+  crossfade?: number;
 }
 
 /** Whole-file exports: the settings, every audio track, no selection. */
@@ -300,6 +304,7 @@ export const api = {
   planExport: (path: string, options: ExportOptions) => invoke<PlanPreview>("plan_export", { path, options }),
   planSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions) => invoke<PlanPreview[]>("plan_segments", { path, ranges, options }),
   planJoin: (pieces: Piece[], options: ExportOptions) => invoke<PlanPreview>("plan_join", { pieces, options }),
+  missingFiles: (paths: string[]) => invoke<string[]>("missing_files", { paths }),
   startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),
   startJoin: (pieces: Piece[], options: ExportOptions, name: string) => invoke<string>("start_join", { pieces, options, name }),
   startSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions, name: string) =>

@@ -4,6 +4,7 @@ import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef,
 import { toast } from "sonner";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { ExportDialog } from "@/components/export-dialog";
+import { type Fade, ReelStrip } from "@/components/reel-strip";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
@@ -16,6 +17,7 @@ import {
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
+import { type Reel, tooShort, total as reelTotal } from "@/lib/reel";
 import { activeOf, batchEstimate, combinePreviews, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { formatEta } from "@/lib/utils";
@@ -35,6 +37,10 @@ export interface ExportHandle {
   cancel(): void;
   focusName(): void;
   openTracks(): void;
+  /** Export the reel. */
+  startReel(): void;
+  /** Crossfade on <-> off. */
+  toggleFade(): void;
 }
 
 type Mode = "separate" | "join";
@@ -74,6 +80,14 @@ export function ExportBar({
   onExportDir,
   ready,
   onExported,
+  reel,
+  missing,
+  canUpdate,
+  onSelectPiece,
+  onRemovePiece,
+  onMovePiece,
+  onUpdatePiece,
+  onClearReel,
 }: {
   ref: Ref<ExportHandle>;
   media: MediaInfo | null;
@@ -88,6 +102,16 @@ export function ExportBar({
   onExportDir: (dir: string | null) => void;
   ready: boolean;
   onExported: (o: Outcome) => void;
+  reel: Reel;
+  /** Source files of reel pieces that no longer exist. */
+  missing: string[];
+  /** The selected piece's source is open, so it can take the current segment. */
+  canUpdate: boolean;
+  onSelectPiece: (i: number) => void;
+  onRemovePiece: (i: number) => void;
+  onMovePiece: (from: number, to: number) => void;
+  onUpdatePiece: () => void;
+  onClearReel: () => void;
 }) {
   const [picked, setPicked] = useState<{ path: string | null; tracks: number[] }>({ path: null, tracks: [] });
   const [name, setName] = useState("");
@@ -168,6 +192,55 @@ export function ExportBar({
       clearTimeout(t);
     };
   }, [media, options, ready, multi, joined, pieces]);
+
+  // ---------- the reel ----------
+
+  const [reelPreview, setReelPreview] = useState<PlanPreview | null>(null);
+  const fadeCfg = prefs.reelFade;
+  const reelCount = reel.list.length;
+  const fadeBlocked = useMemo(() => {
+    if (prefs.goal.kind === "copy") return "Crossfade needs re-encoding";
+    const short = tooShort(reel, fadeCfg.seconds);
+    return short ? `Piece ${short.index + 1} (${short.piece.name}) is shorter than ${Math.round(fadeCfg.seconds * 200) / 100} s` : null;
+  }, [prefs.goal.kind, reel, fadeCfg.seconds]);
+  const fade = fadeCfg.on && !fadeBlocked && reelCount > 1 ? fadeCfg.seconds : 0;
+  const reelPieces = useMemo(() => reel.list.map((x) => ({ input: x.input, start: x.start, end: x.end })), [reel.list]);
+  const reelOptions: ExportOptions = useMemo(
+    () => ({ ...settingsOf(prefs), start: 0, end: 0, audio: null, gpu, crossfade: fade }),
+    [prefs, gpu, fade],
+  );
+  const reelMissing = reel.list.find((x) => missing.includes(x.input));
+  useEffect(() => {
+    if (reelCount === 0 || !ready || reelMissing) {
+      setReelPreview(null);
+      return;
+    }
+    let stale = false;
+    const t = setTimeout(() => {
+      api
+        .planJoin(reelPieces, reelOptions)
+        .then((r) => !stale && setReelPreview(r))
+        .catch((e) => !stale && setReelPreview({ summary: null, ext: null, command: null, error: errorText(e) }));
+    }, 120);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [reelCount, ready, reelMissing, reelPieces, reelOptions]);
+  const reelProblem = reelMissing ? `${reelMissing.name} not found` : (reelPreview?.error ?? null);
+  const reelBlocked = !ready || !!job || !!reelProblem || !reelPreview?.summary;
+  const startReel = useCallback(async () => {
+    if (reelBlocked) return;
+    setFailure(null);
+    setResult(null);
+    try {
+      const id = await api.startJoin(reelPieces, reelOptions, "reel");
+      jobRef.current = id;
+      setJob({ id, progress: null });
+    } catch (e) {
+      setFailure(errorText(e));
+    }
+  }, [reelBlocked, reelPieces, reelOptions]);
 
   useEffect(() => {
     const un = listen<ExportEvent>("export", async ({ payload: e }) => {
@@ -268,6 +341,8 @@ export function ExportBar({
         nameInput.current?.select();
       },
       openTracks: () => setTracksOpen(true),
+      startReel: () => void startReel(),
+      toggleFade: () => onPrefs({ ...prefs, reelFade: { ...prefs.reelFade, on: !prefs.reelFade.on } }),
       toggleJoin: () => multi && chooseMode(joined ? "separate" : "join"),
       copyResult: () => {
         const r = resultRef.current;
@@ -278,8 +353,8 @@ export function ExportBar({
           .catch((e) => toast.error(errorText(e)));
       },
     }),
-    // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef and prefs.goal are read at call time
-    [start, startFiles, openFolder, multi, joined, chooseMode, prefs.goal.kind],
+    // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef is read at call time
+    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs],
   );
 
   const setGoal = (v: string) => {
@@ -305,16 +380,33 @@ export function ExportBar({
 
   return (
     <div className="@container flex shrink-0 flex-col gap-2 border-t border-line px-3 py-2">
+      <ReelStrip
+        reel={reel}
+        missing={missing}
+        fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
+        fadeBlocked={fadeBlocked}
+        onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
+        summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
+        problem={reelProblem}
+        busy={reelBlocked && !reelProblem}
+        canUpdate={canUpdate}
+        onSelect={onSelectPiece}
+        onRemove={onRemovePiece}
+        onMove={onMovePiece}
+        onUpdate={onUpdatePiece}
+        onClear={onClearReel}
+        onExport={() => void startReel()}
+      />
       {result && <ResultRow result={result} onDismiss={() => setResult(null)} />}
       <div className="flex flex-wrap items-center gap-2">
         {multi && (
-          <Tooltip label={<>Separate files or one file <Kbd>Ctrl</Kbd> <Kbd>J</Kbd></>}>
+          <Tooltip label={<>One file per segment, or all joined into one <Kbd>Ctrl</Kbd> <Kbd>J</Kbd></>}>
             <Segmented
               value={mode}
               onValueChange={chooseMode}
               options={[
-                { value: "separate", label: "Separate files" },
-                { value: "join", label: "One file" },
+                { value: "separate", label: "Split" },
+                { value: "join", label: "Join" },
               ]}
             />
           </Tooltip>
@@ -398,7 +490,7 @@ export function ExportBar({
           onValueChange={(v) => onPrefs({ ...prefs, resolution: v, width: null, height: null })}
           disabled={copy || audioOnly}
         >
-          <SelectTrigger className="w-24" aria-label="Resolution">
+          <SelectTrigger className="w-20" aria-label="Resolution">
             {customSize ? <span className="truncate tabular">{`${prefs.width ?? "auto"}×${prefs.height ?? "auto"}`}</span> : <SelectValue />}
           </SelectTrigger>
           <SelectContent>
@@ -427,12 +519,7 @@ export function ExportBar({
             {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
           </SelectContent>
         </Select>
-        <AudioTracksMenu className="w-32" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} open={tracksOpen} onOpenChange={setTracksOpen} title="Audio tracks (T)" />
-        <Tooltip label={<>Export settings <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
-          <Button variant="ghost" size="icon" aria-label="Export settings" onClick={() => setDialog(true)}>
-            <SlidersHorizontal />
-          </Button>
-        </Tooltip>
+        <AudioTracksMenu className="w-28" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} open={tracksOpen} onOpenChange={setTracksOpen} title="Audio tracks (T)" />
       </div>
       {job ? (
         <ProgressRow job={job} onCancel={() => void api.cancelExport(job.id)} />
@@ -459,7 +546,7 @@ export function ExportBar({
           <div className="ml-auto flex shrink-0 items-center">
             <Input
               ref={nameInput}
-              className="w-36 rounded-r-none @2xl:w-48 @3xl:w-56"
+              className="w-36 rounded-r-none @3xl:w-48"
               aria-label="File name"
               title="File name (F2)"
               value={name}
@@ -476,9 +563,14 @@ export function ExportBar({
                 <FolderOpen />
               </Button>
             </Tooltip>
-            <Tooltip label={<>Export <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
-              <Button variant="primary" className="ml-2" disabled={blocked} onClick={() => void start()}>
-                Export
+            <Tooltip label={<>Export settings <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
+              <Button variant="ghost" size="icon" aria-label="Export settings" onClick={() => setDialog(true)}>
+                <SlidersHorizontal />
+              </Button>
+            </Tooltip>
+            <Tooltip label={<>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
+              <Button variant={reelCount > 0 ? "secondary" : "primary"} className="ml-2" disabled={blocked} onClick={() => void start()}>
+                {reelCount > 0 ? "Export clip" : "Export"}
               </Button>
             </Tooltip>
           </div>
