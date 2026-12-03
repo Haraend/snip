@@ -1,16 +1,20 @@
+import { GripHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { fileUrl } from "@/lib/api";
-import { activate, activeOf, hit, resize, type Segments } from "@/lib/segments";
+import { activate, activeOf, hit, move, resize, type Segments } from "@/lib/segments";
 import { formatTime, tickStep } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
-type Drag = "seek" | "in" | "out";
+type Drag = "seek" | "in" | "out" | "move";
+
+/** Narrower than this (px), a segment's grip sits above the track so it never covers the handles. */
+const GRIP_FLUSH = 56;
 
 const SLOT_W = 84; // ~16:9 at the 48px track height
 
 /**
- * Filmstrip track with in/out handles and a playhead. Dragging on the track scrubs; dragging a
- * handle moves that edge (and shows that frame). Hovering shows the nearest filmstrip frame.
+ * Filmstrip track with in/out handles, a grip per segment and a playhead. Dragging on the track
+ * scrubs; dragging a handle moves that edge, dragging a grip moves the whole segment (and shows that frame). Hovering shows the nearest filmstrip frame.
  */
 export function Timeline({
   duration,
@@ -36,6 +40,9 @@ export function Timeline({
   const [drag, setDrag] = useState<Drag | null>(null);
   const segRef = useRef(segments);
   segRef.current = segments;
+  const grab = useRef({ start: 0, t0: 0 });
+  const raf = useRef(0);
+  const queued = useRef(0);
   const sel = activeOf(segments);
 
   useEffect(() => {
@@ -60,6 +67,27 @@ export function Timeline({
       onSeek(t, final);
       return;
     }
+    if (kind === "move") {
+      const cur = segRef.current;
+      const from = activeOf(cur).start;
+      const next = move(cur, cur.active, grab.current.start + (t - grab.current.t0) - from, d);
+      segRef.current = next;
+      onSegments(next);
+      const start = activeOf(next).start;
+      // One seek per animation frame while dragging; the release seeks exactly.
+      queued.current = start;
+      if (final) {
+        cancelAnimationFrame(raf.current);
+        raf.current = 0;
+        onSeek(start, true);
+      } else if (!raf.current) {
+        raf.current = requestAnimationFrame(() => {
+          raf.current = 0;
+          onSeek(queued.current, false);
+        });
+      }
+      return;
+    }
     const next = resize(segRef.current, kind, t, d);
     segRef.current = next;
     onSegments(next);
@@ -82,7 +110,20 @@ export function Timeline({
     }
     apply(kind, t, false);
   };
-  const move = (e: React.PointerEvent) => {
+  const grip = (i: number) => (e: React.PointerEvent) => {
+    if (e.button !== 0 || duration <= 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const cur = activate(segRef.current, i);
+    segRef.current = cur;
+    if (cur !== segments) onSegments(cur);
+    grab.current = { start: cur.list[i].start, t0: timeAt(e.clientX) };
+    setDrag("move");
+    onScrub(true);
+    apply("move", grab.current.t0, false);
+  };
+  const onMove = (e: React.PointerEvent) => {
     const t = timeAt(e.clientX);
     setHover(t);
     if (drag) apply(drag, t, false);
@@ -130,7 +171,7 @@ export function Timeline({
         ref={track}
         className={cn("relative h-12 touch-none", duration > 0 ? "cursor-pointer" : "pointer-events-none opacity-50")}
         onPointerDown={down("seek")}
-        onPointerMove={move}
+        onPointerMove={onMove}
         onPointerUp={up}
         onPointerCancel={up}
         onPointerLeave={() => !drag && setHover(null)}
@@ -168,11 +209,26 @@ export function Timeline({
             <Handle side="out" left={pct(sel.end)} active={drag === "out"} onPointerDown={down("out")} />
           </>
         )}
+        {duration > 0 &&
+          segments.list.map((x, i) => (
+            <Grip
+              // Segments never reorder, so the index keeps the element (and its pointer capture) while it moves.
+              key={i}
+              index={i}
+              seg={x}
+              active={i === segments.active}
+              dragging={drag === "move" && i === segments.active}
+              flush={((x.end - x.start) / d) * width < GRIP_FLUSH}
+              left={pct((x.start + x.end) / 2)}
+              late={(x.start + x.end) / 2 > d * 0.7}
+              onPointerDown={grip(i)}
+            />
+          ))}
         {/* Hover line */}
         {hover != null && !drag && <div className="pointer-events-none absolute inset-y-0 w-px bg-fg-faint" style={{ left: pct(hover) }} />}
         {/* Playhead */}
         <div className="pointer-events-none absolute -top-1 -bottom-1 w-0.5 -translate-x-1/2 rounded-full bg-fg" style={{ left: pct(time) }} />
-        {hover != null && (
+        {hover != null && drag !== "move" && (
           <div
             className="pointer-events-none absolute bottom-full z-20 mb-6 flex -translate-x-1/2 flex-col items-center gap-1 rounded-md border border-line-strong bg-raised p-1 shadow-pop"
             style={{ left: hoverLeft }}
@@ -201,6 +257,58 @@ function Handle({ side, left, active, onPointerDown }: { side: "in" | "out"; lef
       style={{ left }}
     >
       <span className="h-4 w-0.5 rounded-full bg-accent-fg" />
+    </div>
+  );
+}
+
+/** Drag handle for moving a whole segment: a tab on its top edge, above the track when the segment is narrow. */
+function Grip({
+  index,
+  seg,
+  active,
+  dragging,
+  flush,
+  left,
+  late,
+  onPointerDown,
+}: {
+  index: number;
+  seg: { start: number; end: number };
+  active: boolean;
+  dragging: boolean;
+  flush: boolean;
+  left: string;
+  late: boolean;
+  onPointerDown: (e: React.PointerEvent) => void;
+}) {
+  return (
+    <div className="absolute top-0 z-20" style={{ left }}>
+      <div
+        role="button"
+        tabIndex={-1}
+        aria-label={`Move segment ${index + 1}`}
+        title="Move segment"
+        onPointerDown={onPointerDown}
+        className={cn(
+          "absolute left-0 flex h-4 w-8 -translate-x-1/2 items-center justify-center rounded-sm border transition-colors",
+          flush ? "-translate-y-full" : "-translate-y-1/2",
+          dragging ? "cursor-grabbing" : "cursor-grab",
+          active ? "border-accent bg-accent text-accent-fg hover:bg-accent-hover" : "border-line-strong bg-raised text-fg-muted hover:bg-hover hover:text-fg",
+          dragging && "bg-accent-hover",
+        )}
+      >
+        <GripHorizontal className="size-3.5" />
+      </div>
+      {dragging && (
+        <span
+          className={cn(
+            "pointer-events-none absolute -top-7 h-5 rounded-sm border border-line-strong bg-raised px-1 text-xs leading-5 whitespace-nowrap text-fg tabular",
+            late ? "right-5" : "left-5",
+          )}
+        >
+          {formatTime(seg.start)} – {formatTime(seg.end)}
+        </span>
+      )}
     </div>
   );
 }

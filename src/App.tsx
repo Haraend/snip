@@ -22,7 +22,7 @@ import {
 import { isInside } from "@/lib/clip-tree";
 import * as R from "@/lib/reel";
 import * as sel from "@/lib/selection";
-import { activate, activeOf, fit, full, type Segments } from "@/lib/segments";
+import { activeOf, fit, full, type Segments } from "@/lib/segments";
 import { cycleTheme } from "@/lib/theme";
 import logo from "../icon.svg";
 import { formatMB, formatTime } from "@/lib/time";
@@ -73,7 +73,11 @@ export default function App() {
   const [reel, setReel] = useState<R.Reel>(R.empty);
   const [missing, setMissing] = useState<string[]>([]);
   const reelRef = useRef(reel);
-  const pendingRange = useRef<{ path: string; start: number; end: number } | null>(null);
+  // Segments are remembered per video for the session (memory only); the open video's live ones are `segs`.
+  const segMemory = useRef<Record<string, Segments>>({});
+  const segsRef = useRef(segs);
+  segsRef.current = segs;
+  const seekOnOpen = useRef<string | null>(null);
   const player = useRef<PlayerHandle>(null);
   const list = useRef<ClipListHandle>(null);
   const chordRef = useRef<(e: KeyboardEvent) => boolean>(() => false);
@@ -145,6 +149,8 @@ export default function App() {
   // Playback starts as soon as the sources are known. Probe, folder list and filmstrip follow.
   const openFile = useCallback(
     async (path: string) => {
+      const prev = mediaRef.current;
+      if (prev && durationRef.current > 0) segMemory.current[prev.path] = segsRef.current;
       setView("player");
       setLastPath(path);
       setFrames([]);
@@ -174,7 +180,7 @@ export default function App() {
           if (durationRef.current > 0) return;
           durationRef.current = p.duration;
           setDuration(p.duration);
-          setSegs(full(p.duration));
+          setSegs(restore(p.duration));
         })
         .catch((e) => {
           if (mediaRef.current === o) setStatus({ kind: "error", message: errorText(e) });
@@ -201,11 +207,18 @@ export default function App() {
       .catch(() => {});
   }, [opened, status.kind, duration]);
 
+  // The open video's remembered segments, or one full-length segment the first time.
+  const restore = (d: number): Segments => {
+    const kept = mediaRef.current ? segMemory.current[mediaRef.current.path] : undefined;
+    return kept ? fit(kept, d, d) : full(d);
+  };
+  const restoreRef = useRef(restore);
+  restoreRef.current = restore;
   const onDuration = useCallback((d: number) => {
     // Segments that ran to the old end follow the element's own duration.
     const was = durationRef.current;
     durationRef.current = d;
-    setSegs((s) => fit(s, d, was));
+    setSegs((s) => (was <= 0 ? restoreRef.current(d) : fit(s, d, was)));
     setDuration(d);
   }, []);
 
@@ -275,66 +288,45 @@ export default function App() {
     setReel(next);
   }, []);
 
-  const addToReel = useCallback(
-    (all: boolean) => {
-      const o = mediaRef.current;
-      if (!o || durationRef.current <= 0) return;
-      const ranges = all ? segs.list : [activeOf(segs)];
-      const source = durationRef.current;
-      const items = ranges.map((x) => {
-        const piece = { input: o.path, name: o.name, start: x.start, end: x.end, source, thumb: null };
-        return { ...piece, thumb: frames[R.thumbIndex({ ...piece, id: 0 })] ?? null };
-      });
-      const next = R.add(reelRef.current, items);
-      commitReel(next);
-      toast(`Reel: ${next.list.length} ${next.list.length === 1 ? "piece" : "pieces"}`, { duration: 1500 });
-    },
-    [segs, frames, commitReel],
-  );
+  /** Add the open video to the reel, or take it out when it is already there. */
+  const toggleReel = useCallback(() => {
+    const o = mediaRef.current;
+    if (!o || durationRef.current <= 0) return;
+    const source = durationRef.current;
+    const had = R.indexOf(reelRef.current, o.path) >= 0;
+    const next = R.toggle(reelRef.current, { input: o.path, name: o.name, source, thumb: frames[R.thumbIndex()] ?? null });
+    commitReel(next);
+    toast(had ? "Removed from the reel" : `Reel: ${next.list.length} ${next.list.length === 1 ? "video" : "videos"}`, { duration: 1500 });
+  }, [frames, commitReel]);
 
-  /** Show a piece's range in its source video as the only segment. */
-  const showRange = useCallback(
-    (x: R.ReelPiece) => {
-      if (mediaRef.current?.path === x.input) {
-        const end = durationRef.current > 0 ? Math.min(x.end, durationRef.current) : x.end;
-        setSegs((s) => {
-          const k = s.list.findIndex((y) => y.start === x.start && y.end === x.end);
-          return k >= 0 ? activate(s, k) : { list: [{ start: x.start, end }], active: 0 };
-        });
-        player.current?.seekTo(x.start);
-        return;
-      }
-      pendingRange.current = { path: x.input, start: x.start, end: x.end };
-      void openFile(x.input);
-    },
-    [openFile],
-  );
-  const selectPiece = useCallback(
+  /** Select a reel video and show it with its segments. */
+  const selectVideo = useCallback(
     (i: number) => {
       const next = R.select(reelRef.current, i);
       commitReel(next);
-      const x = next.list[i];
-      if (x) showRange(x);
+      const v = next.list[i];
+      if (!v) return;
+      if (mediaRef.current?.path === v.input) player.current?.seekTo(activeOf(segsRef.current).start);
+      else {
+        seekOnOpen.current = v.input;
+        void openFile(v.input);
+      }
     },
-    [commitReel, showRange],
+    [commitReel, openFile],
   );
-  const updatePiece = useCallback(() => {
-    const x = reelRef.current.list[reelRef.current.selected];
-    if (!x || mediaRef.current?.path !== x.input) return;
-    const a = activeOf(segs);
-    commitReel(R.update(reelRef.current, { start: a.start, end: a.end }));
-  }, [segs, commitReel]);
-  const reelKeys = useRef({ add: addToReel, select: selectPiece, update: updatePiece });
-  reelKeys.current = { add: addToReel, select: selectPiece, update: updatePiece };
+  const reelKeys = useRef({ toggle: toggleReel, select: selectVideo });
+  reelKeys.current = { toggle: toggleReel, select: selectVideo };
 
-  // A piece opened from the reel shows its range once the video's length is known.
+  // A video opened from the reel starts at its active segment; one opened any other way that is in the reel gets selected.
   useEffect(() => {
-    const r = pendingRange.current;
-    if (!r || !opened || opened.path !== r.path || duration <= 0 || status.kind !== "ready") return;
-    pendingRange.current = null;
-    setSegs({ list: [{ start: Math.min(r.start, duration), end: Math.min(r.end, duration) }], active: 0 });
-    player.current?.seekTo(r.start);
-  }, [opened, duration, status.kind]);
+    if (!opened || duration <= 0 || status.kind !== "ready") return;
+    if (seekOnOpen.current === opened.path) {
+      seekOnOpen.current = null;
+      player.current?.seekTo(activeOf(segsRef.current).start);
+    }
+    const at = R.indexOf(reelRef.current, opened.path);
+    if (at >= 0 && at !== reelRef.current.selected) commitReel(R.select(reelRef.current, at));
+  }, [opened, duration, status.kind, commitReel]);
 
   // Thumbnails come from the filmstrip of the video that is open.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reelRef holds the current reel
@@ -342,16 +334,16 @@ export default function App() {
     if (!opened) return;
     let next = reelRef.current;
     for (const x of next.list) {
-      const f = !x.thumb && x.input === opened.path ? frames[R.thumbIndex(x)] : null;
+      const f = !x.thumb && x.input === opened.path ? frames[R.thumbIndex()] : null;
       if (f) next = R.setThumb(next, x.id, f);
     }
     if (next !== reelRef.current) commitReel(next);
   }, [frames, reel.list, opened, commitReel]);
 
-  // Pieces whose file is gone are flagged: now, and whenever the window is focused.
+  // Videos whose file is gone are flagged: now, and whenever the window is focused.
   const inputs = useMemo(() => [...new Set(reel.list.map((x) => x.input))], [reel.list]);
   const inputsKey = inputs.join("\n");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `inputs` follows `inputsKey`; adding a piece checks again
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `inputs` follows `inputsKey`; adding a video checks again
   useEffect(() => {
     if (inputs.length === 0) {
       setMissing((m) => (m.length ? [] : m));
@@ -370,6 +362,9 @@ export default function App() {
       window.removeEventListener("focus", check);
     };
   }, [inputsKey, reel.list.length]);
+
+  // Every reel video's current segments: the open one live, the others as remembered.
+  const reelSegments = useMemo(() => (opened && duration > 0 ? { ...segMemory.current, [opened.path]: segs } : { ...segMemory.current }), [opened, duration, segs]);
 
   // ---------- keyboard ----------
 
@@ -395,6 +390,11 @@ export default function App() {
       if (mod && e.shiftKey && (e.key === "c" || e.key === "C") && !isTyping(e.target)) {
         e.preventDefault();
         exporter.current?.copyResult();
+        return;
+      }
+      if (mod && !e.altKey && view === "player" && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !isTyping(e.target)) {
+        e.preventDefault();
+        player.current?.moveSegment(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey);
         return;
       }
       if (mod && !e.altKey && chordRef.current(e)) {
@@ -430,7 +430,6 @@ export default function App() {
           Backspace: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
           BracketLeft: () => keys.select(R.step(r, -1).selected),
           BracketRight: () => keys.select(R.step(r, 1).selected),
-          KeyU: keys.update,
           KeyC: () => exporter.current?.toggleFade(),
         };
         const fn = r.list.length > 0 ? acts[e.code] : undefined;
@@ -469,12 +468,12 @@ export default function App() {
         Escape: () => (document.activeElement as HTMLElement | null)?.blur(),
         p: () => p.playSelection(),
         n: () => p.addSegment(),
+        d: () => p.focusLength(),
         Delete: () => p.removeSegment(),
         Backspace: () => p.removeSegment(),
         "[": () => p.prevSegment(),
         "]": () => p.nextSegment(),
-        r: () => reelKeys.current.add(false),
-        R: () => reelKeys.current.add(true),
+        r: () => reelKeys.current.toggle(),
         "?": () => setShortcuts(true),
       };
       const fn = handled[k];
@@ -745,7 +744,8 @@ export default function App() {
               onStatus={setStatus}
               onOpen={() => void pickFile()}
               onRetry={() => lastPath && void openFile(lastPath)}
-              onAddReel={addToReel}
+              inReel={!!opened && R.indexOf(reel, opened.path) >= 0}
+              onToggleReel={toggleReel}
             />
             <ExportBar
               ref={exporter}
@@ -763,11 +763,10 @@ export default function App() {
               onExported={onExported}
               reel={reel}
               missing={missing}
-              canUpdate={!!opened && reel.list[reel.selected]?.input === opened.path}
-              onSelectPiece={selectPiece}
+              reelSegments={reelSegments}
+              onSelectPiece={selectVideo}
               onRemovePiece={(i) => commitReel(R.remove(reelRef.current, i))}
               onMovePiece={(from, to) => commitReel(R.move(reelRef.current, from, to))}
-              onUpdatePiece={updatePiece}
               onClearReel={() => commitReel(R.clear(reelRef.current))}
             />
           </div>

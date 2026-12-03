@@ -18,7 +18,7 @@ import {
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
-import { type Reel, tooShort, total as reelTotal } from "@/lib/reel";
+import { flatten, type Reel, tooShort, total as reelTotal } from "@/lib/reel";
 import { activeOf, batchEstimate, combinePreviews, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { formatEta } from "@/lib/utils";
@@ -82,12 +82,11 @@ export function ExportBar({
   ready,
   onExported,
   reel,
+  reelSegments,
   missing,
-  canUpdate,
   onSelectPiece,
   onRemovePiece,
   onMovePiece,
-  onUpdatePiece,
   onClearReel,
 }: {
   ref: Ref<ExportHandle>;
@@ -104,14 +103,13 @@ export function ExportBar({
   ready: boolean;
   onExported: (o: Outcome) => void;
   reel: Reel;
-  /** Source files of reel pieces that no longer exist. */
+  /** The current segments of each reel video, by path. */
+  reelSegments: Record<string, Segments>;
+  /** Source files of reel videos that no longer exist. */
   missing: string[];
-  /** The selected piece's source is open, so it can take the current segment. */
-  canUpdate: boolean;
   onSelectPiece: (i: number) => void;
   onRemovePiece: (i: number) => void;
   onMovePiece: (from: number, to: number) => void;
-  onUpdatePiece: () => void;
   onClearReel: () => void;
 }) {
   const [picked, setPicked] = useState<{ path: string | null; tracks: number[] }>({ path: null, tracks: [] });
@@ -199,13 +197,23 @@ export function ExportBar({
   const [reelPreview, setReelPreview] = useState<PlanPreview | null>(null);
   const fadeCfg = prefs.reelFade;
   const reelCount = reel.list.length;
+  // Every segment of every reel video, as it is right now.
+  const flat = useMemo(() => flatten(reel, (p) => reelSegments[p]), [reel, reelSegments]);
   const fadeBlocked = useMemo(() => {
     if (prefs.goal.kind === "copy") return "Crossfade needs re-encoding";
-    const short = tooShort(reel, fadeCfg.seconds);
-    return short ? `Piece ${short.index + 1} (${short.piece.name}) is shorter than ${Math.round(fadeCfg.seconds * 200) / 100} s` : null;
-  }, [prefs.goal.kind, reel, fadeCfg.seconds]);
-  const fade = fadeCfg.on && !fadeBlocked && reelCount > 1 ? fadeCfg.seconds : 0;
-  const reelPieces = useMemo(() => reel.list.map((x) => ({ input: x.input, start: x.start, end: x.end })), [reel.list]);
+    const short = tooShort(flat, fadeCfg.seconds);
+    if (!short) return null;
+    const { name, segment, count } = short.piece;
+    return `${name}${count > 1 ? ` segment ${segment + 1}` : ""} is shorter than ${Math.round(fadeCfg.seconds * 200) / 100} s`;
+  }, [prefs.goal.kind, flat, fadeCfg.seconds]);
+  const fade = fadeCfg.on && !fadeBlocked && flat.length > 1 ? fadeCfg.seconds : 0;
+  const reelPieces = useMemo(() => flat.map((x) => ({ input: x.input, start: x.start, end: x.end })), [flat]);
+  const reelInfo = useMemo(() => {
+    const info: Record<string, { count: number; length: number }> = {};
+    for (const p of flat) info[p.input] = { count: p.count, length: (info[p.input]?.length ?? 0) + p.end - p.start };
+    return info;
+  }, [flat]);
+  const reelTotals = { videos: reel.list.length, segments: flat.length };
   const reelOptions: ExportOptions = useMemo(
     () => ({ ...settingsOf(prefs), start: 0, end: 0, audio: null, gpu, crossfade: fade }),
     [prefs, gpu, fade],
@@ -396,14 +404,14 @@ export function ExportBar({
                 fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
                 fadeBlocked={fadeBlocked}
                 onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
-                summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
+                summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(flat, fade))}`}
                 problem={reelProblem}
                 busy={reelBlocked && !reelProblem}
-                canUpdate={canUpdate}
+                info={reelInfo}
+                totals={reelTotals}
                 onSelect={onSelectPiece}
                 onRemove={onRemovePiece}
                 onMove={onMovePiece}
-                onUpdate={onUpdatePiece}
                 onClear={onClearReel}
                 onExport={() => void startReel()}
               />
@@ -417,14 +425,14 @@ export function ExportBar({
             fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
             fadeBlocked={fadeBlocked}
             onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
-            summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
+            summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(flat, fade))}`}
             problem={reelProblem}
             busy={reelBlocked && !reelProblem}
-            canUpdate={canUpdate}
+            info={reelInfo}
+            totals={reelTotals}
             onSelect={onSelectPiece}
             onRemove={onRemovePiece}
             onMove={onMovePiece}
-            onUpdate={onUpdatePiece}
             onClear={onClearReel}
             onExport={() => void startReel()}
           />

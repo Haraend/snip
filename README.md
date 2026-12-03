@@ -33,10 +33,10 @@ A video player that trims and compresses clips: open a clip, set in and out, Exp
 - **Clip list**: a folder tree for the selected location. Subfolders come first and expand in place, to any depth; each shows how many clips it holds, and expanded folders are remembered per location. Clips show thumbnail, duration, size and date. Sort by date modified (default), date created, name (natural, case-insensitive), size or length, ascending or descending; the choice is saved. The filter box searches the whole location (up to 8 levels deep, 500 matches) and lists matches with their folder. Up/Down move, Right/Left expand and collapse, Enter opens. Thumbnails and durations are made in the background (a few at a time) for expanded folders only and cached by path + modified time + size + a cache version. A thumbnail is the frame about 10% into the clip (at most 5 s), decoded exactly, so clips that start black still show something; it falls back to the first frame. The list is virtualised. Hidden folders and symlinked or junctioned folders are skipped.
 - **Selecting clips**: Ctrl/Cmd+click toggles a clip, Shift+click adds the visible clips between the last clicked one and this one, `X` toggles the focused row, Ctrl+A selects every visible clip, Esc clears. A plain click opens the clip and leaves the selection alone. The selection survives expanding, collapsing, sorting and hiding the list, and clears when the location changes. A bar at the bottom of the list shows `N selected · total size`, a summary of what an export would make (file count and the size goal per file, or the estimate), **Clear** and **Export** (Ctrl+Shift+B).
 - **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s. **Save frame** (camera button, Ctrl+Shift+S) writes the frame at the playhead as a PNG at source resolution to the export folder as `<name>-<time>.png` (for example `clip-1m23.4s.png`; never overwrites). It is extracted by ffmpeg in the background, then a toast names the file, and the file is copied to the clipboard like an export when that setting is on.
-- **Segments**: a video holds a list of segments (ranges, in time order, never overlapping), one of them active. The timeline draws all of them; the active one has the handles. With two or more, a strip under the timeline lists them (number, start–end, length, remove). Add one at the playhead (inside a segment it splits that one), delete the active one (never the last), step to the previous or next, or click one on the timeline. Opening another file resets to one full-length segment.
+- **Segments**: a video holds a list of segments (ranges, in time order, never overlapping), one of them active. The timeline draws all of them; the active one has the handles. With two or more, a strip under the timeline lists them (number, start–end, length, remove). Add one at the playhead (inside a segment it splits that one), delete the active one (never the last), step to the previous or next, or click one on the timeline. Every segment has a grip on its top edge: drag it to move the whole segment, keeping its length (it stops at the video's ends and at its neighbours, shows its start–end while dragging, and the player shows the frame at its start). `Ctrl/Cmd+←/→` move the active segment by 1 s (with Shift, one frame), and the Length field takes a new length (`10`, `10.5` or `1:30`, Enter) keeping the start, moving it back when the segment would run into the next one; `D` focuses the field, Esc restores it. Segments are remembered per video until Snip closes (nothing is saved to disk): opening a video again brings its segments back, and a video seen for the first time starts as one full-length segment.
 - **Export**: a strip under the timeline with preset, goal, format, resolution, frame rate and audio tracks, a gear button for all export settings, and a live summary (`1280×720 · 60 fps · 3.8 Mbps · ≈ 9.6 MB`).
 - **Batch export**: Export in the selection bar runs every selected file whole, with the current export settings, as one cancellable job (`2 / 7` and the current file's percent). Each output is `<source name>-clip` and the size goal applies to each file. A file that fails (unreadable, or settings that don't fit it) is reported by name and the rest continue; cancelling keeps the finished files and removes the partial one. The result lists every file with Copy all; with the clipboard setting on, all outputs are copied. All audio tracks are used.
-- **Reel**: pieces of different videos that export as one. `R` adds the active segment of the open video, `Shift+R` all its segments (or use the button next to the segment controls); a toast shows the piece count. Once the reel has a piece, a strip above the export bar shows the piece count, the live summary of the reel export (`1280×720 · 30 fps · 3.8 Mbps · ≈ 9.6 MB · 0:42`), a **Crossfade** switch, **Clear** and **Export reel**. Each piece shows a frame, its source name and length. Clicking a piece selects it and opens its source with the range as the only segment, so it can be re-trimmed; **Update piece** (`Alt+U`) then copies the current segment into it. Drag pieces or use `Alt+←/→` to reorder. The reel lives in memory: closing Snip or **Clear** discards it. The main button reads **Export clip** while the reel has pieces and still exports the open video; **Export reel** (`Ctrl/Cmd+Shift+R`) uses the same export settings as a join, the size goal covers the whole reel, and the file is named `reel` (numbered when taken). A piece whose source file is gone is flagged and blocks the export.
+- **Reel**: videos that export as one. `R` adds the open video to the reel, and takes it out again when it is already there (the button next to the segment controls is lit while the open video is in the reel). A reel item is the video itself, not a range: the export plays each reel video's segments, in time order, as they are when you export. Trim or add segments before or after adding the video, in any order, and come back to a video later; the reel follows. A video with one full-length segment exports whole. Once the reel has a video, a strip above the export bar shows the counts (`3 videos · 7 segments · 1:42`), the live summary of the reel export (`1280×720 · 30 fps · 3.8 Mbps · ≈ 9.6 MB · 0:42`, updated while a segment is dragged), a **Crossfade** switch, **Clear** and **Export reel**. Each chip shows a frame, the video's name, and its segment count and length (just the length for one segment). Clicking a chip opens that video with its segments and selects the chip; drag chips or use `Alt+←/→` to reorder. The reel lives in memory: closing Snip or **Clear** discards it. The main button reads **Export clip** while the reel has videos and still exports the open video; **Export reel** (`Ctrl/Cmd+Shift+R`) uses the same export settings as a join, the size goal covers the whole reel, and the file is named `reel` (numbered when taken). A video whose file is gone is flagged and blocks the export.
 - **After an export** the file is copied to the clipboard unless that is turned off in Settings (CF_HDROP on Windows, file URL on macOS, `text/uri-list` + `x-special/gnome-copied-files` on X11). The result row has Copy file, Show in folder and Open.
 
 Files open from a command-line argument (which is what a double-click does), a second launch (forwarded to the running window), macOS "Open with", drag and drop, Ctrl/Cmd+O or the Open button. The installers register Snip as an "Open with" handler for mp4, m4v, mkv, mov, webm, avi, ts/mts/m2ts, flv and wmv.
@@ -64,6 +64,8 @@ Ctrl is Cmd on macOS.
 | N | Add a segment at the playhead |
 | Delete, Backspace | Delete the active segment |
 | [ / ] | Previous / next segment (the playhead goes to its start) |
+| Ctrl+← / Ctrl+→ | Move the active segment 1 s (Shift: 1 frame) |
+| D | Type the active segment's length |
 | Ctrl+J | Separate files / one file (two or more segments) |
 | **Export** | |
 | Ctrl+E | Export |
@@ -75,14 +77,12 @@ Ctrl is Cmd on macOS.
 | Ctrl+Shift+C | Copy all files of the last export |
 | Ctrl+Shift+X | Cancel the running export |
 | **Reel** | |
-| R | Add the active segment to the reel |
-| Shift+R | Add all segments to the reel |
+| R | Add the open video to the reel, or remove it |
 | Ctrl+Shift+R | Export the reel |
-| Alt+← / Alt+→ | Move the selected piece earlier / later |
-| Alt+[ / Alt+] | Previous / next piece (opens its source) |
-| Alt+U | Update the piece from the current segment |
+| Alt+← / Alt+→ | Move the selected video earlier / later |
+| Alt+[ / Alt+] | Previous / next video (opens it with its segments) |
 | Alt+C | Crossfade on / off |
-| Alt+Delete, Alt+Backspace | Remove the selected piece |
+| Alt+Delete, Alt+Backspace | Remove the selected video |
 | Alt+Shift+Delete | Clear the reel |
 | **Clip list** | |
 | Ctrl+B | Show / hide the list |
@@ -128,10 +128,10 @@ Single-key shortcuts are ignored while a text field has focus.
 
 ## Crossfade
 
-Off by default; the switch and its length (0.5 s by default, saved with the export settings) are in the reel strip. Consecutive pieces overlap by the length: video with `xfade`, audio with `acrossfade`, so the reel lasts the sum of its pieces minus (pieces − 1) × length. The size goal and the shown length use that total; two-pass encoding works as for any join.
+Off by default; the switch and its length (0.5 s by default, saved with the export settings) are in the reel strip. Every two consecutive pieces of the export overlap by the length, between segments of one video as well as between videos: video with `xfade`, audio with `acrossfade`, so the reel lasts the sum of its segments minus (segments − 1) × length. The size goal and the shown length use that total; two-pass encoding works as for any join.
 
 - Not available with *Original quality* (it needs re-encoding).
-- Not available while a piece is shorter than twice the length; the strip names the piece.
+- Not available while a segment is shorter than twice the length; the strip names the video and segment.
 - A piece without audio fades through silence.
 
 ## Export settings

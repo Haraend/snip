@@ -1,4 +1,4 @@
-import { Blend, RefreshCw, Trash2, X } from "lucide-react";
+import { Blend, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,7 +6,7 @@ import { Kbd } from "@/components/ui/misc";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip } from "@/components/ui/tooltip";
 import { fileUrl } from "@/lib/api";
-import { length, type Reel, type ReelPiece } from "@/lib/reel";
+import type { Reel, ReelVideo } from "@/lib/reel";
 import { formatTime } from "@/lib/time";
 import { cn, revealX } from "@/lib/utils";
 
@@ -27,18 +27,19 @@ interface Props {
   /** What stops Export reel, or null. */
   problem: string | null;
   busy: boolean;
-  canUpdate: boolean;
+  /** Segment count and length of each video, by path, and of the whole export. */
+  info: Record<string, { count: number; length: number }>;
+  totals: { videos: number; segments: number };
   onSelect: (i: number) => void;
   onRemove: (i: number) => void;
   onMove: (from: number, to: number) => void;
-  onUpdate: () => void;
   onClear: () => void;
   onExport: () => void;
 }
 
 const DRAG_PX = 4;
 
-export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, problem, busy, canUpdate, onSelect, onRemove, onMove, onUpdate, onClear, onExport }: Props) {
+export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, problem, busy, info, totals, onSelect, onRemove, onMove, onClear, onExport }: Props) {
   const row = useRef<HTMLDivElement>(null);
   const selectedRef = useRef<HTMLDivElement>(null);
   // Dragging: `from` is the grabbed piece, `over` the place it would drop at.
@@ -50,7 +51,6 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
   useEffect(() => setText(String(fade.seconds)), [fade.seconds]);
   if (reel.list.length === 0) return null;
 
-  const total = reel.list.length;
   const placeAt = (x: number) => {
     const kids = Array.from(row.current?.querySelectorAll<HTMLElement>("[data-piece]") ?? []);
     let over = kids.length - 1;
@@ -89,7 +89,9 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
     else setText(String(fade.seconds));
   };
   const on = fade.on && !fadeBlocked;
+  const counts = `${totals.videos} ${totals.videos === 1 ? "video" : "videos"} · ${totals.segments} ${totals.segments === 1 ? "segment" : "segments"}`;
   const note = problem ?? (fade.on ? fadeBlocked : null);
+  const line = note ?? (summary ? `${counts} · ${summary}` : counts);
 
   return (
     <div className="flex min-w-0 flex-col gap-1" role="group" aria-label="Reel">
@@ -98,8 +100,8 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
           Reel
         </span>
         <span className="shrink-0 text-xs text-fg-muted tabular">
-          {total}
-          <span className="hidden @xl:inline"> {total === 1 ? "piece" : "pieces"}</span>
+          {totals.videos}
+          <span className="hidden @xl:inline"> {totals.videos === 1 ? "video" : "videos"}</span>
         </span>
         <div
           ref={row}
@@ -108,7 +110,7 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
             if (row.current && e.deltaX === 0) row.current.scrollLeft += e.deltaY;
           }}
           role="list"
-          aria-label="Reel pieces"
+          aria-label="Reel videos"
           onPointerMove={onMoveEvt}
           onPointerUp={onUp}
           onPointerCancel={() => {
@@ -120,16 +122,15 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
             <Chip
               key={p.id}
               ref={i === reel.selected ? selectedRef : undefined}
-              piece={p}
+              video={p}
+              info={info[p.input]}
               index={i}
               selected={i === reel.selected}
               missing={missing.includes(p.input)}
               dragging={drag?.from === i}
               mark={drag && drag.from !== i && drag.over === i ? (drag.from < i ? "after" : "before") : null}
-              canUpdate={canUpdate && i === reel.selected}
               onDown={onDown}
               onRemove={onRemove}
-              onUpdate={onUpdate}
             />
           ))}
         </div>
@@ -165,8 +166,8 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
           </Button>
         </Tooltip>
       </div>
-      <div className={cn("min-w-0 truncate text-xs tabular", note ? "text-warning" : "hidden text-fg [@media(min-height:640px)]:block")} title={note ?? summary}>
-        {note ?? summary}
+      <div className={cn("min-w-0 truncate text-xs tabular", note ? "text-warning" : "hidden text-fg [@media(min-height:640px)]:block")} title={line}>
+        {line}
       </div>
     </div>
   );
@@ -174,28 +175,26 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
 
 function Chip({
   ref,
-  piece,
+  video,
+  info,
   index,
   selected,
   missing,
   dragging,
   mark,
-  canUpdate,
   onDown,
   onRemove,
-  onUpdate,
 }: {
   ref?: React.Ref<HTMLDivElement>;
-  piece: ReelPiece;
+  video: ReelVideo;
+  info: { count: number; length: number } | undefined;
   index: number;
   selected: boolean;
   missing: boolean;
   dragging: boolean;
   mark: "before" | "after" | null;
-  canUpdate: boolean;
   onDown: (e: React.PointerEvent, i: number) => void;
   onRemove: (i: number) => void;
-  onUpdate: () => void;
 }) {
   return (
     <div
@@ -203,7 +202,7 @@ function Chip({
       data-piece
       role="listitem"
       aria-current={selected}
-      title={`${piece.input}\n${formatTime(piece.start)}–${formatTime(piece.end)}`}
+      title={video.input}
       className={cn(
         "relative flex h-8 shrink-0 touch-none items-center gap-2 rounded-sm border pr-1 select-none",
         selected ? "border-accent bg-accent-subtle" : "border-line hover:bg-hover",
@@ -215,21 +214,14 @@ function Chip({
       onPointerDown={(e) => onDown(e, index)}
     >
       <div className="h-full w-12 shrink-0 overflow-hidden rounded-l-sm bg-active">
-        {piece.thumb && <img src={fileUrl(piece.thumb)} alt="" draggable={false} className="size-full object-cover" />}
+        {video.thumb && <img src={fileUrl(video.thumb)} alt="" draggable={false} className="size-full object-cover" />}
       </div>
       <div className="flex min-w-0 flex-col">
-        <span className={cn("max-w-16 truncate @xl:max-w-28 text-xs leading-4", missing ? "text-danger" : "text-fg")}>{piece.name}</span>
-        <span className="text-2xs leading-3 text-fg-muted tabular">{missing ? "Not found" : formatTime(length(piece))}</span>
+        <span className={cn("max-w-16 truncate @xl:max-w-28 text-xs leading-4", missing ? "text-danger" : "text-fg")}>{video.name}</span>
+        <span className="text-2xs leading-3 text-fg-muted tabular">{missing ? "Not found" : info ? (info.count > 1 ? `${info.count} segments · ${formatTime(info.length)}` : formatTime(info.length)) : ""}</span>
       </div>
-      {canUpdate && (
-        <Tooltip label={<>Update from current segment <Kbd>Alt</Kbd> <Kbd>U</Kbd></>}>
-          <Button variant="ghost" size="icon-sm" className="size-5" aria-label="Update piece from current segment" onClick={onUpdate}>
-            <RefreshCw />
-          </Button>
-        </Tooltip>
-      )}
       <Tooltip label={<>Remove <Kbd>Alt</Kbd> <Kbd>Delete</Kbd></>}>
-        <Button data-remove variant="ghost" size="icon-sm" className="size-5" aria-label={`Remove piece ${index + 1}`} onClick={() => onRemove(index)}>
+        <Button data-remove variant="ghost" size="icon-sm" className="size-5" aria-label={`Remove ${video.name}`} onClick={() => onRemove(index)}>
           <X />
         </Button>
       </Tooltip>
