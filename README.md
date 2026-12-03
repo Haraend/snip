@@ -217,6 +217,7 @@ Built and tested on Linux. Windows is the main target. The macOS build compiles 
 
 - Media work is done by [ffmpeg](https://ffmpeg.org/).
 - The screenshots use NASA footage, which is in the public domain: "Earth in 4K – Space Station Expedition 67-68 Edition" (NASA Johnson Space Center) and "Artemis I Launch" (NASA Marshall Space Flight Center).
+- The screenshot in versions 0.1 and 0.2 (still in the git history) showed a frame from "Sintel", © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 
 ## Licence
 
