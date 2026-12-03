@@ -16,7 +16,8 @@ window.addEventListener("contextmenu", (e) => {
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    <TooltipProvider delayDuration={400}>
+    {/* Not hoverable: a tooltip that stays open while the pointer crosses towards it blocks its neighbour's. */}
+    <TooltipProvider delayDuration={400} disableHoverableContent>
       <CrashScreen>
         <App />
       </CrashScreen>

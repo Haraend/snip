@@ -119,6 +119,7 @@ export interface Settings {
   ffmpegPath: string | null;
   copyOnFinish: boolean;
   gpu: boolean;
+  checkUpdatesOnStart: boolean;
   export: ExportPrefs | null;
   clipSort: ClipSort;
   expanded: Record<string, string[]>;

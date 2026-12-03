@@ -375,11 +375,6 @@ export function Player({
               {muted || volume === 0 ? <VolumeX /> : <Volume2 />}
             </Button>
           </Tooltip>
-          <Tooltip label={<>Save frame as PNG <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>S</Kbd></>}>
-            <Button variant="ghost" size="icon" className="hidden @xl:inline-flex" aria-label="Save frame" disabled={!ready} onClick={() => actions.grabFrame()}>
-              <Camera />
-            </Button>
-          </Tooltip>
           <Slider
             className="hidden w-16 @3xl:flex"
             aria-label="Volume"
@@ -390,6 +385,11 @@ export function Player({
             disabled={!ready}
             onValueChange={([v]) => setVol({ volume: v ?? 1, muted: false })}
           />
+          <Tooltip label={<>Save frame as PNG <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>S</Kbd></>}>
+            <Button variant="ghost" size="icon" className="hidden @xl:inline-flex" aria-label="Save frame" disabled={!ready} onClick={() => actions.grabFrame()}>
+              <Camera />
+            </Button>
+          </Tooltip>
           <div className="ml-auto flex min-w-0 items-center gap-1">
             <Tooltip label={<>Set in at playhead <Kbd>I</Kbd></>}>
               <Button variant="ghost" size="sm" disabled={!ready} onClick={() => actions.setIn()}>

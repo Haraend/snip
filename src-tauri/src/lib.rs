@@ -283,7 +283,7 @@ async fn install_ffmpeg(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
     r.map(|_| ()).map_err(AppError::from)
 }
 
-/// Runs only when the user clicks "Check for updates".
+/// Runs when the user clicks "Check for updates", and once at launch if they turned that on.
 #[tauri::command]
 async fn check_update() -> Res<update::UpdateStatus> {
     tokio::task::spawn_blocking(|| update::check(env!("CARGO_PKG_VERSION")))

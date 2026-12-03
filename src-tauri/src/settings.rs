@@ -17,6 +17,8 @@ pub struct Settings {
     pub ffmpeg_path: Option<String>,
     pub copy_on_finish: bool,
     pub gpu: bool,
+    /// Ask GitHub for a newer release once at launch. Off unless the user turns it on.
+    pub check_updates_on_start: bool,
     /// Last export choices, owned by the UI.
     pub export: Option<serde_json::Value>,
     /// Clip list order. Written by `save_list_state`, not by `save_settings`.
@@ -27,7 +29,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { folders: None, output_dir: None, ffmpeg_path: None, copy_on_finish: true, gpu: true, export: None, clip_sort: Sort::default(), expanded: HashMap::new() }
+        Settings { folders: None, output_dir: None, ffmpeg_path: None, copy_on_finish: true, gpu: true, check_updates_on_start: false, export: None, clip_sort: Sort::default(), expanded: HashMap::new() }
     }
 }
 
@@ -88,7 +90,7 @@ mod tests {
         let file = dir.join("cfg").join("settings.json");
         let s = Settings::load(&file);
         assert_eq!(s, Settings::default());
-        assert!(s.copy_on_finish && s.gpu);
+        assert!(s.copy_on_finish && s.gpu && !s.check_updates_on_start);
         assert_eq!(s.effective_folders(Some(&dir)), vec![dir.to_string_lossy().into_owned()]);
         assert!(s.effective_folders(Some(&dir.join("missing"))).is_empty());
         assert_eq!(s.export_dir(Some(Path::new("/home/u/Videos")), Path::new("/data")), PathBuf::from("/home/u/Videos/Snip"));

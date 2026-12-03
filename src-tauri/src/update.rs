@@ -1,5 +1,5 @@
-//! Manual update check. One HTTPS GET, only when the user clicks the button; nothing is
-//! downloaded or installed. No Tauri types here so it can be tested.
+//! Update check. One HTTPS GET when the user clicks the button, or once at launch if they
+//! turned that setting on; nothing is downloaded or installed. No Tauri types here so it can be tested.
 
 use serde::Serialize;
 use std::cmp::Ordering;

@@ -3,6 +3,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, Settings as SettingsIcon, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
@@ -245,6 +246,14 @@ export default function App() {
       setPrefsState(migratePrefs(i.settings.export));
       // A file opened from the command line may already have set its own folder.
       if (!mediaRef.current) void loadList(i.folders[0] ?? i.exportDir);
+      // Off by default; says nothing when up to date or offline.
+      if (i.settings.checkUpdatesOnStart)
+        void api
+          .checkUpdate()
+          .then((u) => {
+            if (u.available) toast(`Snip ${u.latest} is available`, { duration: Number.POSITIVE_INFINITY, closeButton: true, action: { label: "Release page", onClick: () => void openUrl(u.url).catch((e) => toast.error(errorText(e))) } });
+          })
+          .catch(() => {});
       await recheck();
     })().catch((e) => toast.error(errorText(e)));
   }, [loadList, recheck]);

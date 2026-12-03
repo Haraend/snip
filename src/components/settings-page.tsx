@@ -221,6 +221,9 @@ export function SettingsPage({
                 </Button>
               </SettingRow>
               <UpdateRow version={info.version} />
+              <SettingRow title="Check for updates on start">
+                <Switch checked={s.checkUpdatesOnStart} onCheckedChange={(v) => void save({ checkUpdatesOnStart: v })} />
+              </SettingRow>
             </Card>
           </Section>
         </div>

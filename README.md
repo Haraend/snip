@@ -201,12 +201,14 @@ These are third-party builds fetched over HTTPS. Snip does not check them agains
 
 ## Network
 
-Snip connects to the internet in two cases, both started by a click:
+Snip connects to the internet in two cases, both started by a click, plus one you can switch on:
 
 - **Download** (ffmpeg): fetches the archive from the source in the table above.
 - **Check for updates** (Settings, About): one HTTPS request to `api.github.com/repos/Haraend/snip/releases/latest`, sending only `User-Agent: Snip/<version>` and `Accept`. The release page opens in your browser on request. Nothing is downloaded or installed.
 
-Nothing runs in the background: no automatic update check, no telemetry, no analytics. Fonts and all other assets are bundled, and the window's content security policy allows no remote origins. Video is served to the player from a local port on 127.0.0.1. On Windows, the installer fetches the WebView2 runtime only if the system does not have it; that is the installer, not the app.
+- **Check for updates on start** (Settings, About; off by default): the same single request once at launch. If a newer release exists, a notice with a link to the release page appears; otherwise nothing is shown.
+
+Nothing else runs in the background: no telemetry, no analytics. Fonts and all other assets are bundled, and the window's content security policy allows no remote origins. Video is served to the player from a local port on 127.0.0.1. On Windows, the installer fetches the WebView2 runtime only if the system does not have it; that is the installer, not the app.
 
 ## Build
 
