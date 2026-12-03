@@ -90,3 +90,12 @@ export const clearFinishedWhy = (jobs: QueueJob[]): string | null => (jobs.some(
 
 /** Copying, showing or opening what a job made. */
 export const noFilesWhy = (job: QueueJob): string | null => (outputs(job).length > 0 ? null : "No files made");
+
+/** Adding clips to the export queue needs ffmpeg. */
+export const queueWhy = (ready: boolean): string | null => (ready ? null : "ffmpeg isn't ready");
+
+/** Adding clips to the reel: none left to add when each is in it already. */
+export const reelAddWhy = (inReel: number, total: number): string | null => (total > 0 && inReel === total ? (total === 1 ? "Already in the reel" : "All already in the reel") : null);
+
+/** Moving clips into a folder they are all in already. */
+export const MOVE_HERE = "Already in this folder";

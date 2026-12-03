@@ -1,5 +1,5 @@
 import { DropdownMenu as D } from "radix-ui";
-import { Check } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import type * as React from "react";
 import { cn } from "@/lib/utils";
 
@@ -94,4 +94,28 @@ export function DropdownMenuSeparator({ className, ...props }: React.ComponentPr
 
 export function DropdownMenuShortcut({ className, ...props }: React.ComponentProps<"span">) {
   return <span className={cn("ml-auto pl-4 text-2xs text-fg-faint", className)} {...props} />;
+}
+
+export const DropdownMenuSub = D.Sub;
+
+/** An item that opens a submenu to its right. */
+export function DropdownMenuSubTrigger({ className, children, ...props }: React.ComponentProps<typeof D.SubTrigger>) {
+  return (
+    <D.SubTrigger className={cn(item, "data-[state=open]:bg-hover", className)} {...props}>
+      {children}
+      <ChevronRight className="ml-auto" />
+    </D.SubTrigger>
+  );
+}
+
+export function DropdownMenuSubContent({ className, sideOffset = 4, ...props }: React.ComponentProps<typeof D.SubContent>) {
+  return (
+    <D.Portal>
+      <D.SubContent
+        sideOffset={sideOffset}
+        className={cn("z-50 min-w-40 overflow-hidden rounded-md border border-line-strong bg-raised p-1 shadow-pop animate-pop", className)}
+        {...props}
+      />
+    </D.Portal>
+  );
 }

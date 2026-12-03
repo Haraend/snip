@@ -59,3 +59,11 @@ export function batchSummary(n: number, goal: ExportSettings["goal"], previews: 
           : null;
   return [files, each, bad > 0 ? `${bad} failing` : null].filter(Boolean).join(" · ");
 }
+
+/** The selection without these paths (trashed clips). */
+export function without(s: Selection, gone: readonly string[]): Selection {
+  if (!gone.some((p) => s.items.has(p))) return s;
+  const items = new Map(s.items);
+  for (const p of gone) items.delete(p);
+  return { items, anchor: s.anchor !== null && gone.includes(s.anchor) ? null : s.anchor };
+}

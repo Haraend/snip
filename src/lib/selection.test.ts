@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlanPreview } from "./api.ts";
-import { anchorAt, batchSummary, NONE, paths, range, selectAll, toggle, totalSize } from "./selection.ts";
+import { anchorAt, batchSummary, NONE, paths, range, selectAll, toggle, totalSize, without } from "./selection.ts";
 
 const clips = ["a", "b", "c", "d", "e"].map((p, i) => ({ path: `/v/${p}.mp4`, size: (i + 1) * 100 }));
 const ok = (bytes: number | null): PlanPreview => ({ summary: { estimatedBytes: bytes } as PlanPreview["summary"], ext: "mp4", command: null, error: null });
@@ -69,4 +69,12 @@ test("the batch summary is data per file", () => {
   assert.equal(batchSummary(2, { kind: "quality", level: "high" }, null), "2 files");
   const bad: PlanPreview = { summary: null, ext: null, command: null, error: "x" };
   assert.equal(batchSummary(2, { kind: "size", mb: 25 }, [ok(1), bad]), "2 files · under 25 MB each · 1 failing");
+});
+
+test("trashed clips leave the selection, and the anchor with them", () => {
+  const s = range(anchorAt(NONE, "/v/b.mp4"), clips, "/v/d.mp4");
+  const out = without(s, ["/v/b.mp4", "/v/x.mp4"]);
+  assert.deepEqual(paths(out), ["/v/c.mp4", "/v/d.mp4"]);
+  assert.equal(out.anchor, null);
+  assert.equal(without(s, ["/v/zzz.mp4"]), s);
 });

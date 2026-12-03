@@ -106,7 +106,7 @@ Ctrl is Cmd on macOS.
 | Ctrl+Shift+B | Export the selected clips |
 | Ctrl+C | Copy the focused or selected files (list focused) |
 | Ctrl+Shift+Enter | Show the focused clip, or the open one, in its folder |
-| Ctrl+Delete | Move the focused clip to the trash (Exports, list focused) |
+| Ctrl+Delete | Move the focused clip or the selection to the trash (list focused); plain Delete also works in Exports |
 | Ctrl+Shift+L | Sort by menu |
 | Ctrl+Shift+D | Ascending / descending |
 | F5 | Refresh the list |

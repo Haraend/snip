@@ -1,5 +1,6 @@
 mod clip;
 mod export;
+mod files;
 mod fetch;
 mod grab;
 mod library;
@@ -1137,6 +1138,21 @@ fn ensure_dir(path: String) -> Res<()> {
     std::fs::create_dir_all(&path).map_err(|e| AppError::Message(format!("Cannot create {path}: {e}")))
 }
 
+// ---------- renaming and moving ----------
+
+/// Rename a clip within its folder; returns the new path.
+#[tauri::command]
+fn rename_file(path: String, name: String) -> Res<String> {
+    Ok(path_string(&files::rename(Path::new(&path), &name)?))
+}
+
+/// Move clips into a folder without overwriting; the report says what moved and what stayed.
+#[tauri::command]
+fn move_files(paths: Vec<String>, dir: String) -> Res<files::MoveReport> {
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    Ok(files::move_into(&paths, Path::new(&dir))?)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -1239,7 +1255,9 @@ pub fn run() {
             reveal,
             open_path,
             trash_file,
-            ensure_dir
+            ensure_dir,
+            rename_file,
+            move_files
         ])
         .build(tauri::generate_context!())
         .expect("error while building application");

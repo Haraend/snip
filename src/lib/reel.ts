@@ -58,6 +58,16 @@ export function add(r: Reel, item: NewVideo): Reel {
   return { list: [...r.list, { ...item, id: r.nextId }], selected: r.list.length, nextId: r.nextId + 1 };
 }
 
+/** Append the videos that are not in the reel yet, in order; the selection stays where it was. */
+export function addMissing(r: Reel, items: NewVideo[]): Reel {
+  let next = r;
+  for (const item of items) {
+    if (indexOf(next, item.input) >= 0) continue;
+    next = { ...next, list: [...next.list, { ...item, id: next.nextId }], nextId: next.nextId + 1 };
+  }
+  return next;
+}
+
 /** Add the video, or remove it when it is already in the reel. */
 export const toggle = (r: Reel, item: NewVideo): Reel => {
   const at = indexOf(r, item.input);

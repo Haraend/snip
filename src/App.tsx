@@ -24,6 +24,7 @@ import {
   type AppInfo, api, baseName, errorText, type ExportPrefs, isVideo, type MediaInfo, type OpenInfo, type Outcome,
   type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
+import { clipFiles } from "@/lib/clip-files";
 import { isInside } from "@/lib/clip-tree";
 import * as R from "@/lib/reel";
 import * as sel from "@/lib/selection";
@@ -91,6 +92,10 @@ export default function App() {
   const [histRev, setHistRev] = useState(0);
   const held = useRef<{ before: Segments; scope: string } | null>(null);
   const seekOnOpen = useRef<string | null>(null);
+  // Where a video reopened after a rename or move starts.
+  const resume = useRef<{ path: string; time: number } | null>(null);
+  // Counts changes made to the segments kept per video from outside the player.
+  const [segRev, setSegRev] = useState(0);
   const player = useRef<PlayerHandle>(null);
   const list = useRef<ClipListHandle>(null);
   const chordRef = useRef<(e: KeyboardEvent) => boolean>(() => false);
@@ -373,13 +378,24 @@ export default function App() {
     },
     [commitReel, openFile],
   );
+  const files = clipFiles({
+    mediaRef, durationRef, segMemory, segsRef, reelRef, hist, player, resume, setSelection, commitReel, editReel, openFile,
+    changed: () => {
+      setSegRev((n) => n + 1);
+      setHistRev((n) => n + 1);
+    },
+  });
   const reelKeys = useRef({ toggle: toggleReel, select: selectVideo });
   reelKeys.current = { toggle: toggleReel, select: selectVideo };
 
   // A video opened from the reel starts at its active segment; one opened any other way that is in the reel gets selected.
   useEffect(() => {
     if (!opened || duration <= 0 || status.kind !== "ready") return;
-    if (seekOnOpen.current === opened.path) {
+    if (resume.current?.path === opened.path) {
+      player.current?.seekTo(resume.current.time);
+      resume.current = null;
+      seekOnOpen.current = null;
+    } else if (seekOnOpen.current === opened.path) {
       seekOnOpen.current = null;
       player.current?.seekTo(activeOf(segsRef.current).start);
     }
@@ -423,7 +439,7 @@ export default function App() {
   }, [inputsKey, reel.list.length]);
 
   // Every reel video's current segments: the open one live, the others as remembered.
-  const reelSegments = useMemo(() => (opened && duration > 0 ? { ...segMemory.current, [opened.path]: segs } : { ...segMemory.current }), [opened, duration, segs]);
+  const reelSegments = useMemo(() => (opened && duration > 0 ? { ...segMemory.current, [opened.path]: segs } : { ...segMemory.current }), [opened, duration, segs, segRev]);
 
   // ---------- undo and redo ----------
 
@@ -634,6 +650,7 @@ export default function App() {
 
   const folders = info?.folders ?? [];
   const exportDir = info?.exportDir ?? "";
+  const places = useMemo(() => [...new Set([...folders, exportDir])].filter(Boolean), [folders, exportDir]);
   const showTransient = transientDir && !folders.includes(transientDir) && transientDir !== exportDir;
   const setFolders = (f: string[]) => info && saveSettings({ ...info.settings, folders: f }).catch((e) => toast.error(errorText(e)));
   const addFolder = async () => {
@@ -839,6 +856,12 @@ export default function App() {
             settings={info?.settings ?? null}
             activePath={opened?.path ?? null}
             canTrash={dir === exportDir}
+            ready={ready}
+            places={places}
+            inReel={(p) => R.indexOf(reel, p) >= 0}
+            onAddToReel={(clips) => void files.addToReel(clips)}
+            onRename={files.rename}
+            onMove={files.move}
             onOpen={(e) => void openFile(e.path)}
             onCollapse={() => toggleList(false)}
           />
