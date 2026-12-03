@@ -1,0 +1,66 @@
+import { DropdownMenu as D } from "radix-ui";
+import { Check } from "lucide-react";
+import type * as React from "react";
+import { cn } from "@/lib/utils";
+
+export const DropdownMenu = D.Root;
+export const DropdownMenuTrigger = D.Trigger;
+export const DropdownMenuGroup = D.Group;
+
+export function DropdownMenuContent({ className, sideOffset = 4, ...props }: React.ComponentProps<typeof D.Content>) {
+  return (
+    <D.Portal>
+      <D.Content
+        sideOffset={sideOffset}
+        className={cn(
+          "z-50 min-w-40 overflow-hidden rounded-md border border-line-strong bg-raised p-1 shadow-pop animate-pop",
+          className,
+        )}
+        {...props}
+      />
+    </D.Portal>
+  );
+}
+
+const item =
+  "relative flex h-7 items-center gap-2 rounded-sm px-2 text-sm text-fg outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:text-fg-muted";
+
+export function DropdownMenuItem({
+  className,
+  danger,
+  ...props
+}: React.ComponentProps<typeof D.Item> & { danger?: boolean }) {
+  return (
+    <D.Item
+      className={cn(item, danger && "text-danger data-[highlighted]:bg-danger-subtle [&_svg]:text-danger", className)}
+      {...props}
+    />
+  );
+}
+
+export function DropdownMenuCheckboxItem({
+  className,
+  children,
+  ...props
+}: React.ComponentProps<typeof D.CheckboxItem>) {
+  return (
+    <D.CheckboxItem className={cn(item, "pr-7", className)} {...props}>
+      {children}
+      <D.ItemIndicator className="absolute right-2 flex">
+        <Check />
+      </D.ItemIndicator>
+    </D.CheckboxItem>
+  );
+}
+
+export function DropdownMenuLabel({ className, ...props }: React.ComponentProps<typeof D.Label>) {
+  return <D.Label className={cn("px-2 py-1 text-2xs font-medium text-fg-faint", className)} {...props} />;
+}
+
+export function DropdownMenuSeparator({ className, ...props }: React.ComponentProps<typeof D.Separator>) {
+  return <D.Separator className={cn("-mx-1 my-1 h-px bg-line", className)} {...props} />;
+}
+
+export function DropdownMenuShortcut({ className, ...props }: React.ComponentProps<"span">) {
+  return <span className={cn("ml-auto pl-4 text-2xs text-fg-faint", className)} {...props} />;
+}

@@ -1,0 +1,49 @@
+import { Dialog, DialogBody, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Kbd } from "@/components/ui/misc";
+
+const mod = navigator.userAgent.includes("Mac") ? "⌘" : "Ctrl";
+
+export const SHORTCUTS: [string[][], string][] = [
+  [[["Space"], ["K"]], "Play / pause"],
+  [[["J"], ["L"]], "Back / forward 5 s"],
+  [[["←"], ["→"]], "Back / forward 1 s (Shift: 5 s)"],
+  [[[","], ["."]], "Previous / next frame"],
+  [[["I"], ["O"]], "Set in / out at the playhead"],
+  [[["Shift", "I"], ["Shift", "O"]], "Jump to in / out"],
+  [[["P"]], "Play the selection on a loop"],
+  [[["M"]], "Mute"],
+  [[[mod, "O"]], "Open a file"],
+  [[[mod, "E"]], "Export"],
+  [[["?"]], "This list"],
+];
+
+export function ShortcutsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Keyboard shortcuts</DialogTitle>
+        </DialogHeader>
+        <DialogBody className="pt-2">
+          <div className="flex flex-col divide-y divide-line">
+            {SHORTCUTS.map(([keys, label]) => (
+              <div key={label} className="flex h-8 items-center justify-between gap-4">
+                <span className="text-sm text-fg-muted">{label}</span>
+                <span className="flex items-center gap-2">
+                  {keys.map((combo, i) => (
+                    <span key={combo.join("+")} className="flex items-center gap-1">
+                      {i > 0 && <span className="text-2xs text-fg-faint">or</span>}
+                      {combo.map((k) => (
+                        <Kbd key={k}>{k}</Kbd>
+                      ))}
+                    </span>
+                  ))}
+                </span>
+              </div>
+            ))}
+          </div>
+        </DialogBody>
+      </DialogContent>
+    </Dialog>
+  );
+}

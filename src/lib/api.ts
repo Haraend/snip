@@ -1,0 +1,217 @@
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+
+export type Level = "high" | "medium" | "low";
+export type Goal = { kind: "size"; mb: number } | { kind: "quality"; level: Level } | { kind: "copy" };
+export type Format = "mp4-h264" | "mp4-h265" | "mp4-av1" | "webm-vp9" | "gif" | "mp3" | "m4a";
+export type AudioSel = { kind: "mix" } | { kind: "mute" } | { kind: "track"; index: number };
+
+/** Saved between sessions (no selection). */
+export interface ExportPrefs {
+  goal: Goal;
+  resolution: string;
+  fps: string;
+  format: Format;
+  audio: "mix" | "mute";
+}
+
+export interface ExportOptions {
+  start: number;
+  end: number;
+  goal: Goal;
+  resolution: string;
+  fps: string;
+  format: Format;
+  audio: AudioSel;
+  gpu: boolean;
+}
+
+export interface Settings {
+  folders: string[] | null;
+  outputDir: string | null;
+  ffmpegPath: string | null;
+  copyOnFinish: boolean;
+  gpu: boolean;
+  export: ExportPrefs | null;
+}
+
+export interface SizePreset {
+  mb: number;
+  note: string;
+}
+
+export interface AppInfo {
+  version: string;
+  os: string;
+  settings: Settings;
+  folders: string[];
+  exportDir: string;
+  videosDir: string | null;
+  sizePresets: SizePreset[];
+}
+
+export interface ToolsStatus {
+  ok: boolean;
+  error: string | null;
+  version: string | null;
+  ffmpeg: string | null;
+  source: "custom" | "managed" | "system" | null;
+  hardware: string[];
+  formats: { format: Format; unavailable: string | null }[];
+  canDownload: boolean;
+  downloadSource: string | null;
+}
+
+export interface FetchProgress {
+  phase: "download" | "extract";
+  part: number;
+  parts: number;
+  done: number;
+  total: number | null;
+}
+
+export interface ClipMeta {
+  duration: number;
+  width: number | null;
+  height: number | null;
+  videoCodec: string | null;
+  thumb: string | null;
+  error: string | null;
+}
+
+export interface ClipEntry {
+  path: string;
+  name: string;
+  size: number;
+  modified: number;
+  meta: ClipMeta | null;
+  thumb: string | null;
+}
+
+export interface MediaSrc {
+  kind: "asset" | "http";
+  value: string;
+}
+
+export interface AudioTrack {
+  codec: string;
+  channels: number;
+  sampleRate: number;
+  bitrate: number | null;
+  title: string | null;
+}
+
+export interface Probe {
+  duration: number;
+  startTime: number;
+  format: string;
+  size: number;
+  bitrate: number | null;
+  video: { codec: string; width: number; height: number; fps: number; pixFmt: string; rotation: number; bitrate: number | null } | null;
+  audio: AudioTrack[];
+}
+
+export interface MediaInfo {
+  path: string;
+  name: string;
+  folder: string | null;
+  probe: Probe;
+  src: MediaSrc;
+  proxy: MediaSrc | null;
+  needsProxy: boolean;
+  defaultName: string;
+}
+
+export interface Summary {
+  action: string;
+  encoder: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  videoKbps: number | null;
+  audioKbps: number | null;
+  length: number;
+  estimatedBytes: number | null;
+  estimateExact: boolean;
+  copyFits: boolean;
+  copyBytes: number | null;
+}
+
+export interface PlanPreview {
+  summary: Summary | null;
+  ext: string | null;
+  error: string | null;
+}
+
+export interface ExportProgress {
+  percent: number;
+  speed: number | null;
+  eta: number | null;
+  stage: string;
+}
+
+export interface Outcome {
+  output: string;
+  size: number;
+  length: number;
+  encoder: string;
+  retries: number;
+  note: string | null;
+}
+
+export interface ExportEvent {
+  id: string;
+  state: "running" | "done" | "failed" | "cancelled";
+  progress?: ExportProgress;
+  outcome?: Outcome;
+  error?: string;
+  log?: string;
+  copied: boolean;
+}
+
+export const VIDEO_EXTS = ["mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "mts", "m2ts", "flv", "wmv", "mpg", "mpeg", "3gp", "ogv"];
+
+export function isVideo(path: string) {
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  return VIDEO_EXTS.includes(ext);
+}
+
+/** One code path for media URLs: asset protocol (Windows/macOS) or the loopback server (Linux). */
+export function srcUrl(m: MediaSrc) {
+  return m.kind === "asset" ? convertFileSrc(m.value) : m.value;
+}
+
+export const fileUrl = (path: string) => convertFileSrc(path);
+
+export function errorText(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e instanceof Error) return e.message;
+  return String(e);
+}
+
+export function baseName(path: string) {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? path;
+}
+
+export const api = {
+  appInfo: () => invoke<AppInfo>("app_info"),
+  saveSettings: (settings: Settings) => invoke<AppInfo>("save_settings", { settings }),
+  takePendingOpen: () => invoke<string[]>("take_pending_open"),
+  toolsStatus: () => invoke<ToolsStatus>("tools_status"),
+  installFfmpeg: () => invoke<void>("install_ffmpeg"),
+  cancelInstall: () => invoke<void>("cancel_install"),
+  listFolder: (dir: string) => invoke<ClipEntry[]>("list_folder", { dir }),
+  clipEntry: (path: string) => invoke<ClipEntry>("clip_entry", { path }),
+  openMedia: (path: string) => invoke<MediaInfo>("open_media", { path }),
+  makeProxy: (path: string, transcode: boolean) => invoke<MediaSrc>("make_proxy", { path, transcode }),
+  cancelProxy: () => invoke<void>("cancel_proxy"),
+  filmstrip: (path: string, duration: number, count: number) => invoke<(string | null)[]>("filmstrip", { path, duration, count }),
+  planExport: (path: string, options: ExportOptions) => invoke<PlanPreview>("plan_export", { path, options }),
+  startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),
+  cancelExport: (id: string) => invoke<void>("cancel_export", { id }),
+  copyFile: (path: string) => invoke<void>("copy_file", { path }),
+  reveal: (path: string) => invoke<void>("reveal", { path }),
+  openPath: (path: string) => invoke<void>("open_path", { path }),
+  trashFile: (path: string) => invoke<void>("trash_file", { path }),
+  ensureDir: (path: string) => invoke<void>("ensure_dir", { path }),
+};
