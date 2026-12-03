@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, Scissors, Settings as SettingsIcon, X } from "lucide-react";
+import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, Settings as SettingsIcon, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
@@ -24,6 +24,7 @@ import * as R from "@/lib/reel";
 import * as sel from "@/lib/selection";
 import { activate, activeOf, fit, full, type Segments } from "@/lib/segments";
 import { cycleTheme } from "@/lib/theme";
+import logo from "../icon.svg";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -623,7 +624,7 @@ export default function App() {
     <AppShell
       sidebar={
         <Sidebar>
-          <SidebarHeader icon={<Scissors />} name="Snip" trailing={info && <span className="text-xs text-fg-faint tabular">{info.version}</span>} />
+          <SidebarHeader logo={logo} name="Snip" trailing={info && <span className="text-xs text-fg-faint tabular">{info.version}</span>} />
           <SidebarSection label="Locations">
             {folders.map((f) => (
               <FolderItem key={f} path={f} active={view === "player" && dir === f} onClick={() => go(f)} action={{ icon: <X />, label: "Remove from sidebar", run: () => void setFolders(folders.filter((x) => x !== f)) }} />

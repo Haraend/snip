@@ -26,12 +26,14 @@ export function Sidebar({ className, children }: { className?: string; children:
 }
 
 /** App identity at the top of the sidebar. `icon` is a lucide icon element. */
-export function SidebarHeader({ icon, name, trailing }: { icon: React.ReactNode; name: string; trailing?: React.ReactNode }) {
+export function SidebarHeader({ icon, logo, name, trailing }: { icon?: React.ReactNode; logo?: string; name: string; trailing?: React.ReactNode }) {
   return (
     <div className="flex h-11 shrink-0 items-center gap-2 px-3">
-      <span className="flex size-5 items-center justify-center rounded-sm bg-accent text-accent-fg [&_svg]:size-3">
-        {icon}
-      </span>
+      {logo ? (
+        <img src={logo} alt="" draggable={false} className="size-5" />
+      ) : (
+        <span className="flex size-5 items-center justify-center rounded-sm bg-accent text-accent-fg [&_svg]:size-3">{icon}</span>
+      )}
       <span className="flex-1 truncate text-sm font-semibold">{name}</span>
       {trailing}
     </div>
