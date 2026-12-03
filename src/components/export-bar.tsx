@@ -5,7 +5,8 @@ import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { ExportDialog } from "@/components/export-dialog";
-import { type Fade, ReelStrip } from "@/components/reel-strip";
+import { ReelStrip } from "@/components/reel-strip";
+import { TransitionMenu } from "@/components/transition-menu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
@@ -17,9 +18,9 @@ import {
   api, type ClipEntry, errorText, type ExportEvent, type FileFailure, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
-import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
-import { flatten, type Reel, tooShort, total as reelTotal } from "@/lib/reel";
-import { activeOf, batchEstimate, combinePreviews, type Segments } from "@/lib/segments";
+import { allTracks, BUILTIN_PRESETS, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, NOT_IN_BUILD, summaryText } from "@/lib/export-prefs";
+import { explainPiece, flatten, length as pieceLength, type Reel, toPieces, total as reelTotal } from "@/lib/reel";
+import { activeOf, batchEstimate, combinePreviews, isAltered, type Segments, toRanges } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { formatEta } from "@/lib/utils";
 
@@ -40,8 +41,8 @@ export interface ExportHandle {
   openTracks(): void;
   /** Export the reel. */
   startReel(): void;
-  /** Crossfade on <-> off. */
-  toggleFade(): void;
+  /** Next (1) or previous (-1) transition style. */
+  cycleTransition(dir: 1 | -1): void;
 }
 
 type Mode = "separate" | "join";
@@ -150,13 +151,25 @@ export function ExportBar({
     setFailure(null);
   }, [media?.path]);
 
-  const options: ExportOptions | null = useMemo(
-    () => (media ? { ...settingsOf(prefs), start: active.start, end: active.end, audio: ticked, gpu } : null),
+  const copy = prefs.goal.kind === "copy";
+  const caps = useMemo(() => ({ copy, tools }), [copy, tools]);
+  const unavailableTransitions = tools?.unavailableTransitions ?? [];
+  const blockedTransition = copy ? "Needs re-encoding" : null;
+  const fxCount = effectCount(effectiveEffects(prefs.effects, caps));
+  // Stream copy would drop what these change.
+  const changesPicture = fxCount > 0 || segments.list.some(isAltered);
+  const kind = !multi ? "single" : joined ? "join" : "separate";
+  const buildOptions = useCallback(
+    (p: ExportPrefs, c: { copy: boolean; tools: ToolsStatus | null }): ExportOptions =>
+      exportOptions(kind, p, c, { start: active.start, end: active.end, audio: ticked, gpu }, active),
     // biome-ignore lint/correctness/useExhaustiveDependencies: `ticked` is derived from picked and media
-    [media, active.start, active.end, prefs, picked, gpu],
+    [kind, active, picked, media, gpu],
   );
+  const options: ExportOptions | null = useMemo(() => (media ? buildOptions(prefs, caps) : null), [media, buildOptions, prefs, caps]);
   const path = media?.path ?? "";
-  const pieces = useMemo(() => segments.list.map((s) => ({ input: path, start: s.start, end: s.end })), [segments.list, path]);
+  const ranges = useMemo(() => toRanges(segments), [segments]);
+  const pieces = useMemo(() => ranges.map((r) => ({ input: path, ...r })), [ranges, path]);
+  const segmentPieces = useMemo(() => segments.list.map((_, i) => ({ input: path, name: "", start: 0, end: 0, video: 0, segment: i, count: segments.list.length })), [segments.list, path]);
   // Live plan preview (debounced): one file, the join, or one plan per segment.
   useEffect(() => {
     if (!media || !options || !ready) {
@@ -165,11 +178,11 @@ export function ExportBar({
       return;
     }
     let stale = false;
-    const fail = (e: unknown) => !stale && setPreview({ summary: null, ext: null, command: null, error: errorText(e) });
+    const fail = (e: unknown) => !stale && setPreview({ summary: null, ext: null, command: null, error: explainPiece(errorText(e), segmentPieces, true) });
     const t = setTimeout(() => {
       if (multi && !joined) {
         api
-          .planSegments(media.path, pieces, options)
+          .planSegments(media.path, ranges, options)
           .then((list) => {
             if (stale) return;
             setBatch(list);
@@ -190,34 +203,23 @@ export function ExportBar({
       stale = true;
       clearTimeout(t);
     };
-  }, [media, options, ready, multi, joined, pieces]);
+  }, [media, options, ready, multi, joined, pieces, ranges]);
 
   // ---------- the reel ----------
 
   const [reelPreview, setReelPreview] = useState<PlanPreview | null>(null);
-  const fadeCfg = prefs.reelFade;
   const reelCount = reel.list.length;
   // Every segment of every reel video, as it is right now.
   const flat = useMemo(() => flatten(reel, (p) => reelSegments[p]), [reel, reelSegments]);
-  const fadeBlocked = useMemo(() => {
-    if (prefs.goal.kind === "copy") return "Crossfade needs re-encoding";
-    const short = tooShort(flat, fadeCfg.seconds);
-    if (!short) return null;
-    const { name, segment, count } = short.piece;
-    return `${name}${count > 1 ? ` segment ${segment + 1}` : ""} is shorter than ${Math.round(fadeCfg.seconds * 200) / 100} s`;
-  }, [prefs.goal.kind, flat, fadeCfg.seconds]);
-  const fade = fadeCfg.on && !fadeBlocked && flat.length > 1 ? fadeCfg.seconds : 0;
-  const reelPieces = useMemo(() => flat.map((x) => ({ input: x.input, start: x.start, end: x.end })), [flat]);
+  const reelPieces = useMemo(() => toPieces(flat), [flat]);
   const reelInfo = useMemo(() => {
     const info: Record<string, { count: number; length: number }> = {};
-    for (const p of flat) info[p.input] = { count: p.count, length: (info[p.input]?.length ?? 0) + p.end - p.start };
+    for (const p of flat) info[p.input] = { count: p.count, length: (info[p.input]?.length ?? 0) + pieceLength(p) };
     return info;
   }, [flat]);
   const reelTotals = { videos: reel.list.length, segments: flat.length };
-  const reelOptions: ExportOptions = useMemo(
-    () => ({ ...settingsOf(prefs), start: 0, end: 0, audio: null, gpu, crossfade: fade }),
-    [prefs, gpu, fade],
-  );
+  const reelOptions: ExportOptions = useMemo(() => exportOptions("reel", prefs, caps, { start: 0, end: 0, audio: null, gpu }), [prefs, caps, gpu]);
+  const reelEstimate = reelTotal(flat, effectiveTransition(prefs.transition, caps));
   const reelMissing = reel.list.find((x) => missing.includes(x.input));
   useEffect(() => {
     if (reelCount === 0 || !ready || reelMissing) {
@@ -236,7 +238,7 @@ export function ExportBar({
       clearTimeout(t);
     };
   }, [reelCount, ready, reelMissing, reelPieces, reelOptions]);
-  const reelProblem = reelMissing ? `${reelMissing.name} not found` : (reelPreview?.error ?? null);
+  const reelProblem = reelMissing ? `${reelMissing.name} not found` : reelPreview?.error ? explainPiece(reelPreview.error, flat) : null;
   const reelBlocked = !ready || !!job || !!reelProblem || !reelPreview?.summary;
   const startReel = useCallback(async () => {
     if (reelBlocked) return;
@@ -294,21 +296,21 @@ export function ExportBar({
       if (blocked || !media || !options) return;
       setFailure(null);
       setResult(null);
-      const o = goal ? { ...options, goal } : options;
+      const o = goal ? buildOptions({ ...prefs, goal }, { copy: goal.kind === "copy", tools }) : options;
       const n = name || media.defaultName;
       try {
         const id = !multi
           ? await api.startExport(media.path, o, n)
           : joined
             ? await api.startJoin(pieces, o, n)
-            : await api.startSegments(media.path, pieces, o, n);
+            : await api.startSegments(media.path, ranges, o, n);
         jobRef.current = id;
         setJob({ id, progress: null });
       } catch (e) {
         setFailure(errorText(e));
       }
     },
-    [blocked, media, options, name, multi, joined, pieces],
+    [blocked, media, options, name, multi, joined, pieces, ranges, buildOptions, prefs, tools],
   );
   const startFiles = useCallback(
     async (paths: string[]) => {
@@ -319,14 +321,14 @@ export function ExportBar({
       setFailure(null);
       setResult(null);
       try {
-        const id = await api.startFiles(paths, { ...settingsOf(prefs), gpu });
+        const id = await api.startFiles(paths, filesOptions(prefs, caps, gpu));
         jobRef.current = id;
         setJob({ id, progress: null });
       } catch (e) {
         setFailure(errorText(e));
       }
     },
-    [prefs, gpu],
+    [prefs, gpu, caps],
   );
   const openFolder = useCallback(() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e))), [exportDir]);
   const resultRef = useRef(result);
@@ -340,7 +342,7 @@ export function ExportBar({
       startFiles: (paths) => void startFiles(paths),
       copyExport: () => {
         const p = previewRef.current;
-        if (p?.summary?.copyFits && prefs.goal.kind !== "copy") void start({ kind: "copy" });
+        if (p?.summary?.copyFits && prefs.goal.kind !== "copy" && !changesPicture) void start({ kind: "copy" });
       },
       openSettings: () => setDialog(true),
       openFolder,
@@ -351,7 +353,9 @@ export function ExportBar({
       },
       openTracks: () => setTracksOpen(true),
       startReel: () => void startReel(),
-      toggleFade: () => onPrefs({ ...prefs, reelFade: { ...prefs.reelFade, on: !prefs.reelFade.on } }),
+      cycleTransition: (dir) => {
+        if (reelCount > 0 || joined) onPrefs({ ...prefs, transition: { ...prefs.transition, style: cycleStyle(prefs.transition.style, dir, unavailableTransitions) } });
+      },
       toggleJoin: () => multi && chooseMode(joined ? "separate" : "join"),
       copyResult: () => {
         const r = resultRef.current;
@@ -363,7 +367,7 @@ export function ExportBar({
       },
     }),
     // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef is read at call time
-    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs],
+    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, reelCount, unavailableTransitions],
   );
 
   const setGoal = (v: string) => {
@@ -375,7 +379,6 @@ export function ExportBar({
     else if (v.startsWith("quality:")) onPrefs({ ...prefs, goal: { kind: "quality", level: v.slice(8) as "high" } });
   };
   const goal = goalValue(prefs.goal, presets);
-  const copy = prefs.goal.kind === "copy";
   const gif = prefs.format === "gif";
   const audioOnly = isAudioFormat(prefs.format);
   const video = probe?.video;
@@ -386,6 +389,7 @@ export function ExportBar({
   const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
   const allPresets = [...BUILTIN_PRESETS, ...prefs.presets];
   const summary = summaryText(s, prefs.goal.kind, copy, gif, batch ? batchEstimate(batch) : undefined);
+  const reelSummary = reelPreview?.summary ? `${summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null)} · ${formatTime(reelPreview.summary.length)}` : formatTime(reelEstimate);
 
   // The reel strip is drawn above the timeline, in a slot the player provides.
   const [reelSlot, setReelSlot] = useState<HTMLElement | null>(null);
@@ -401,10 +405,11 @@ export function ExportBar({
               <ReelStrip
                 reel={reel}
                 missing={missing}
-                fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
-                fadeBlocked={fadeBlocked}
-                onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
-                summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(flat, fade))}`}
+                transition={prefs.transition}
+                unavailable={unavailableTransitions}
+                blocked={blockedTransition}
+                onTransition={(t) => onPrefs({ ...prefs, transition: t })}
+                summary={reelSummary}
                 problem={reelProblem}
                 busy={reelBlocked && !reelProblem}
                 info={reelInfo}
@@ -422,10 +427,11 @@ export function ExportBar({
           <ReelStrip
             reel={reel}
             missing={missing}
-            fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
-            fadeBlocked={fadeBlocked}
-            onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
-            summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(flat, fade))}`}
+            transition={prefs.transition}
+            unavailable={unavailableTransitions}
+            blocked={blockedTransition}
+            onTransition={(t) => onPrefs({ ...prefs, transition: t })}
+            summary={reelSummary}
             problem={reelProblem}
             busy={reelBlocked && !reelProblem}
             info={reelInfo}
@@ -450,6 +456,16 @@ export function ExportBar({
               ]}
             />
           </Tooltip>
+        )}
+        {joined && (
+          <TransitionMenu
+            value={prefs.transition}
+            onChange={(t) => onPrefs({ ...prefs, transition: t })}
+            unavailable={unavailableTransitions}
+            blocked={blockedTransition}
+            showScope={false}
+            compact
+          />
         )}
         {/* Built-in presets are the size goals next to this; the picker is for saved ones. */}
         {prefs.presets.length > 0 && (
@@ -576,7 +592,7 @@ export function ExportBar({
               <span className="text-fg tabular">{summary}</span>
             )}
           </div>
-          {!failure && !preview?.error && s?.copyFits && !copy && (
+          {!failure && !preview?.error && s?.copyFits && !copy && !changesPicture && (
             <Tooltip label={<>{multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>E</Kbd></>}>
               <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
                 No re-encode
@@ -603,9 +619,10 @@ export function ExportBar({
                 <FolderOpen />
               </Button>
             </Tooltip>
-            <Tooltip label={<>Export settings <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
-              <Button variant="ghost" size="icon" aria-label="Export settings" onClick={() => setDialog(true)}>
+            <Tooltip label={<>Export settings{fxCount > 0 ? ` · ${fxCount} ${fxCount === 1 ? "effect" : "effects"}` : ""} <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
+              <Button variant="ghost" size="icon" className={fxCount > 0 ? "w-auto gap-1 px-2" : undefined} aria-label="Export settings" onClick={() => setDialog(true)}>
                 <SlidersHorizontal />
+                {fxCount > 0 && <span className="rounded-sm bg-accent-subtle px-1 text-2xs leading-4 font-semibold text-accent tabular">FX {fxCount}</span>}
               </Button>
             </Tooltip>
             <Tooltip label={<>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>

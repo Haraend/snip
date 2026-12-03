@@ -10,9 +10,9 @@ import { InputGroup } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/misc";
 import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
-import { api, type ClipEntry, type ClipSort, errorText, type ExportSettings, type Listing, type PlanPreview, type Settings, type SortKey } from "@/lib/api";
+import { api, type ClipEntry, type ClipSort, errorText, type ExportSettings, type Listing, type PlanPreview, type Settings, type SortKey, type ToolsStatus } from "@/lib/api";
 import { firstRowAt, flatten, resortByLength, type Row, rowHeight, type TreeNode } from "@/lib/clip-tree";
-import { settingsOf } from "@/lib/export-prefs";
+import { filesOptions } from "@/lib/export-prefs";
 import * as sel from "@/lib/selection";
 import { formatMB } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -53,6 +53,7 @@ export function ClipList({
   hidden,
   selection,
   exportSettings,
+  tools,
   gpu,
   onSelection,
   onExportFiles,
@@ -71,6 +72,7 @@ export function ClipList({
   hidden: boolean;
   selection: sel.Selection;
   exportSettings: ExportSettings;
+  tools: ToolsStatus | null;
   gpu: boolean;
   onSelection: (s: sel.Selection) => void;
   onExportFiles: (paths: string[]) => void;
@@ -265,7 +267,7 @@ export function ClipList({
     if (picked === 0 || picked > PLAN_LIMIT || goal.kind === "copy") return;
     let stale = false;
     const t = setTimeout(() => {
-      api.planFiles(pickedKey.split("\n"), { ...settingsOf(exportSettings), gpu }).then(
+      api.planFiles(pickedKey.split("\n"), filesOptions(exportSettings, { copy: false, tools }, gpu)).then(
         (p) => !stale && setPlans(p),
         () => {},
       );
@@ -275,7 +277,7 @@ export function ClipList({
       clearTimeout(t);
     };
     // biome-ignore lint/correctness/useExhaustiveDependencies: pickedKey stands for the selection
-  }, [pickedKey, exportSettings, gpu]);
+  }, [pickedKey, exportSettings, gpu, tools]);
   const summary = sel.batchSummary(picked, goal, plans);
 
   // ---------- actions ----------

@@ -6,7 +6,7 @@ import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } fro
 import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
-import { DEFAULT_PREFS } from "@/lib/export-prefs";
+import { DEFAULT_PREFS, migratePrefs } from "@/lib/export-prefs";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
 import { SettingsPage } from "@/components/settings-page";
@@ -233,7 +233,7 @@ export default function App() {
     (async () => {
       const i = await api.appInfo();
       setInfo(i);
-      setPrefsState({ ...DEFAULT_PREFS, goal: { kind: "size", mb: i.sizePresets[0]?.mb ?? 10 }, ...(i.settings.export ?? {}) });
+      setPrefsState(migratePrefs(i.settings.export, { ...DEFAULT_PREFS, goal: { kind: "size", mb: i.sizePresets[0]?.mb ?? 10 } }));
       // A file opened from the command line may already have set its own folder.
       if (!mediaRef.current) void loadList(i.folders[0] ?? i.exportDir);
       await recheck();
@@ -430,9 +430,9 @@ export default function App() {
           Backspace: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
           BracketLeft: () => keys.select(R.step(r, -1).selected),
           BracketRight: () => keys.select(R.step(r, 1).selected),
-          KeyC: () => exporter.current?.toggleFade(),
+          KeyC: () => exporter.current?.cycleTransition(e.shiftKey ? -1 : 1),
         };
-        const fn = r.list.length > 0 ? acts[e.code] : undefined;
+        const fn = r.list.length > 0 || e.code === "KeyC" ? acts[e.code] : undefined;
         if (fn) {
           e.preventDefault();
           fn();
@@ -460,6 +460,9 @@ export default function App() {
         o: () => p.setOut(),
         O: () => p.jumpOut(),
         m: () => p.toggleMute(),
+        M: () => p.muteSegment(),
+        "<": () => p.speedBy(-1),
+        ">": () => p.speedBy(1),
         t: () => exporter.current?.openTracks(),
         Home: () => p.toStart(),
         End: () => p.toEnd(),
@@ -677,6 +680,7 @@ export default function App() {
             hidden={!listVisible}
             selection={selection}
             exportSettings={prefs}
+            tools={tools}
             gpu={info?.settings.gpu ?? true}
             onSelection={setSelection}
             onExportFiles={(paths) => exporter.current?.startFiles(paths)}

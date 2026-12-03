@@ -183,3 +183,79 @@ test("parseLength reads seconds and clock times", () => {
   assert.equal(parseLength(".5"), 0.5);
   for (const bad of ["", "abc", "0", "-3", "1:2:3:4", "1:", ":30", "1e3", "5s"]) assert.equal(parseLength(bad), null, bad);
 });
+
+// ---------- speed and volume ----------
+
+import { isAltered, outLength, setSpeed, setVolume, SPEEDS, speedOf, stepSpeed, toggleMute, toRanges, volumeOf } from "./segments.ts";
+
+test("speed and volume default to 1 and are kept off the segment while they are", () => {
+  const s = seg([[10, 20], [30, 40]], 1);
+  assert.equal(speedOf(s.list[0]), 1);
+  assert.equal(volumeOf(s.list[0]), 1);
+  const slow = setSpeed(s, 1, 0.5);
+  assert.deepEqual(slow.list[1], { start: 30, end: 40, speed: 0.5 });
+  assert.equal(setSpeed(slow, 1, 0.5), slow);
+  assert.deepEqual(setSpeed(slow, 1, 1).list[1], { start: 30, end: 40 });
+  assert.equal(setSpeed(s, 1, 1), s);
+  assert.equal(setSpeed(s, 1, 99).list[1].speed, 4);
+  assert.equal(setSpeed(s, 1, 0.01).list[1].speed, 0.25);
+  assert.equal(setSpeed(s, 7, 2), s);
+  assert.equal(setSpeed(s, 1, Number.NaN), s);
+  assert.equal(setVolume(s, 0, 5).list[0].volume, 2);
+  assert.equal(setVolume(s, 0, -1).list[0].volume, 0);
+  assert.equal(setVolume(s, 0, 1), s);
+});
+
+test("outLength and isAltered", () => {
+  assert.equal(outLength({ start: 0, end: 10, speed: 0.5 }), 20);
+  assert.equal(outLength({ start: 0, end: 10, speed: 4 }), 2.5);
+  assert.equal(outLength({ start: 0, end: 10 }), 10);
+  assert.equal(isAltered({ start: 0, end: 1 }), false);
+  assert.equal(isAltered({ start: 0, end: 1, volume: 0 }), true);
+  assert.equal(isAltered({ start: 0, end: 1, speed: 2 }), true);
+});
+
+test("stepSpeed walks the list and stops at its ends", () => {
+  let s = seg([[0, 10]]);
+  const seen = [1];
+  for (let i = 0; i < 6; i++) {
+    s = stepSpeed(s, 1);
+    seen.push(speedOf(s.list[0]));
+  }
+  assert.deepEqual(seen, [1, 1.5, 2, 4, 4, 4, 4]);
+  assert.equal(stepSpeed(s, 1), s);
+  for (let i = 0; i < 9; i++) s = stepSpeed(s, -1);
+  assert.equal(speedOf(s.list[0]), SPEEDS[0]);
+  // From a speed between two steps (typed elsewhere) it goes to the next step in that direction.
+  assert.equal(speedOf(stepSpeed(setSpeed(seg([[0, 10]]), 0, 1.2), 1).list[0]), 1.5);
+  assert.equal(speedOf(stepSpeed(setSpeed(seg([[0, 10]]), 0, 1.2), -1).list[0]), 1);
+});
+
+test("mute toggles the active segment only", () => {
+  const s = seg([[0, 10], [20, 30]], 1);
+  const m = toggleMute(s);
+  assert.equal(m.list[1].volume, 0);
+  assert.equal(m.list[0].volume, undefined);
+  assert.deepEqual(toggleMute(m).list[1], { start: 20, end: 30 });
+});
+
+test("speed and volume travel with split, move, length, resize and fit", () => {
+  const base = setVolume(setSpeed(seg([[10, 30]]), 0, 0.5), 0, 0.5);
+  const props = { speed: 0.5, volume: 0.5 };
+  const split = add(base, 20, D);
+  assert.ok(split);
+  assert.deepEqual(split.list.map((x) => [x.start, x.end, x.speed, x.volume]), [[10, 20, 0.5, 0.5], [20, 30, 0.5, 0.5]]);
+  assert.deepEqual(move(base, 0, 5, D).list[0], { start: 15, end: 35, ...props });
+  assert.deepEqual(setLength(base, 0, 5, D).list[0], { start: 10, end: 15, ...props });
+  assert.deepEqual(setIn(base, 12, D).list[0], { start: 12, end: 30, ...props });
+  assert.deepEqual(setOut(base, 25, D).list[0], { start: 10, end: 25, ...props });
+  assert.deepEqual(resize(base, "out", 40, D).list[0], { start: 10, end: 40, ...props });
+  assert.deepEqual(fit(base, 25, D).list[0], { start: 10, end: 25, ...props });
+  // A new segment in a gap starts at the defaults.
+  assert.deepEqual(add(base, 50, D)?.list[1], { start: 50, end: 100 });
+});
+
+test("toRanges sends speed and volume only where they are not 1", () => {
+  const s = setVolume(setSpeed(seg([[0, 5], [10, 15], [20, 25]]), 0, 2), 1, 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(toRanges(s))), [{ start: 0, end: 5, speed: 2 }, { start: 10, end: 15, volume: 0 }, { start: 20, end: 25 }]);
+});

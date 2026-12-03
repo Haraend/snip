@@ -19,6 +19,23 @@ export interface Crop {
   bottom: number;
 }
 
+export type TransitionStyle = "cut" | "crossfade" | "black" | "flash" | "whip" | "zoom" | "glitch";
+export interface Transition {
+  style: TransitionStyle;
+  seconds: number;
+  /** "videos": between reel videos only; "all": between every two segments. */
+  scope: "videos" | "all";
+}
+export type Vertical = "off" | "crop" | "blur";
+export interface Effects {
+  fadeIn: number;
+  fadeOut: number;
+  bars: boolean;
+  pop: boolean;
+  sharpen: boolean;
+  vertical: Vertical;
+}
+
 /** Everything about an export except the selection and the audio tracks. */
 export interface ExportSettings {
   goal: Goal;
@@ -41,6 +58,7 @@ export interface ExportSettings {
   gainDb: number;
   normalize: boolean;
   container: Container | null;
+  effects: Effects;
 }
 
 export interface SavedPreset {
@@ -51,15 +69,23 @@ export interface SavedPreset {
 /** Saved between sessions (no selection). */
 export interface ExportPrefs extends ExportSettings {
   presets: SavedPreset[];
-  /** Reel crossfade: the switch and its length in seconds. */
-  reelFade: { on: boolean; seconds: number };
+  /** How joined pieces are joined. */
+  transition: Transition;
+  /** Old preference (from before transitions); read once to migrate. */
+  reelFade?: { on: boolean; seconds: number };
+}
+
+/** One range of the open file, with the segment's speed and volume when they are not 1. */
+export interface Range {
+  start: number;
+  end: number;
+  speed?: number;
+  volume?: number;
 }
 
 /** One range of one input file; a join concatenates a list of these in order. */
-export interface Piece {
+export interface Piece extends Range {
   input: string;
-  start: number;
-  end: number;
 }
 
 export interface ExportOptions extends ExportSettings {
@@ -68,12 +94,16 @@ export interface ExportOptions extends ExportSettings {
   /** Audio tracks to include; empty is none, null is all. */
   audio: number[] | null;
   gpu: boolean;
-  /** Joins: seconds of crossfade between pieces; 0 or absent is a hard cut. */
-  crossfade?: number;
+  /** Joins: how pieces are joined; absent is a hard cut. */
+  transition?: Transition;
+  /** Single export: playback speed of the selection, 0.25-4. (`speed` is already the encoder preset.) */
+  playbackSpeed?: number;
+  /** Single export: volume of the selection, 0-2. */
+  volume?: number;
 }
 
 /** Whole-file exports: the settings, every audio track, no selection. */
-export type FilesOptions = ExportSettings & { gpu: boolean };
+export type FilesOptions = ExportSettings & { gpu: boolean; playbackSpeed: number; volume: number };
 
 export interface Settings {
   folders: string[] | null;
@@ -115,6 +145,10 @@ export interface ToolsStatus {
   source: "custom" | "managed" | "system" | null;
   hardware: string[];
   formats: { format: Format; unavailable: string | null }[];
+  /** TransitionStyle names this ffmpeg build cannot make. */
+  unavailableTransitions?: string[];
+  /** Effects field names this ffmpeg build cannot make. */
+  unavailableEffects?: string[];
   canDownload: boolean;
   downloadSource: string | null;
 }
@@ -305,12 +339,12 @@ export const api = {
   liveSource: (path: string) => invoke<string>("live_source", { path }),
   filmstrip: (path: string, duration: number, count: number) => invoke<(string | null)[]>("filmstrip", { path, duration, count }),
   planExport: (path: string, options: ExportOptions) => invoke<PlanPreview>("plan_export", { path, options }),
-  planSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions) => invoke<PlanPreview[]>("plan_segments", { path, ranges, options }),
+  planSegments: (path: string, ranges: Range[], options: ExportOptions) => invoke<PlanPreview[]>("plan_segments", { path, ranges, options }),
   planJoin: (pieces: Piece[], options: ExportOptions) => invoke<PlanPreview>("plan_join", { pieces, options }),
   missingFiles: (paths: string[]) => invoke<string[]>("missing_files", { paths }),
   startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),
   startJoin: (pieces: Piece[], options: ExportOptions, name: string) => invoke<string>("start_join", { pieces, options, name }),
-  startSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions, name: string) =>
+  startSegments: (path: string, ranges: Range[], options: ExportOptions, name: string) =>
     invoke<string>("start_segments", { path, ranges, options, name }),
   planFiles: (paths: string[], options: FilesOptions) => invoke<PlanPreview[]>("plan_files", { paths, options }),
   startFiles: (paths: string[], options: FilesOptions) => invoke<string>("start_files", { paths, options }),

@@ -1,16 +1,18 @@
-import { Camera, Film, FolderOpen, ListPlus, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
+import { AudioLines, Camera, Film, FolderOpen, ListPlus, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/shell";
 import { SegmentStrip } from "@/components/segment-strip";
 import { Timeline } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuShortcut, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Kbd, Spinner } from "@/components/ui/misc";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { toast } from "sonner";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
 import { api, errorText, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
-import { activate, activeOf, add, move, parseLength, remove, setIn, setLength, setOut, type Segments, step } from "@/lib/segments";
+import { activate, activeOf, add, hit, MAX_VOLUME, move, outLength, parseLength, remove, setIn, setLength, setOut, type Segments, setSpeed, setVolume, SPEEDS, speedOf, step, stepSpeed, toggleMute, volumeOf } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
 import { usePlayback } from "@/lib/use-playback";
 import { cn } from "@/lib/utils";
@@ -39,7 +41,13 @@ export interface PlayerHandle {
   /** Move the active segment by one second, or one frame with `fine`. */
   moveSegment(dir: -1 | 1, fine: boolean): void;
   focusLength(): void;
+  /** Step the active segment's export speed down (-1) or up (1). */
+  speedBy(dir: -1 | 1): void;
+  /** Mute the active segment's export audio, or restore it. */
+  muteSegment(): void;
 }
+
+const speedText = (v: number) => `${v}×`;
 
 export type { PlayerStatus };
 
@@ -110,6 +118,8 @@ export function Player({
   segRef.current = segments;
   const loopRef = useRef(loop);
   loopRef.current = loop;
+  const volRef = useRef(volume);
+  volRef.current = muted ? 0 : volume;
 
   // Persist volume; apply to the element.
   useEffect(() => {
@@ -141,6 +151,12 @@ export function Player({
       if (v) {
         const s = selRef.current;
         const at = pbRef.current.position();
+        // The preview plays a segment as it will export: its speed, and its volume on top of the player's.
+        const inside = segRef.current.list[hit(segRef.current, at)];
+        const rate = inside ? speedOf(inside) : 1;
+        if (v.playbackRate !== rate) v.playbackRate = rate;
+        const vol = Math.min(1, volRef.current * (inside ? volumeOf(inside) : 1));
+        if (v.volume !== vol) v.volume = vol;
         if (loopRef.current && !v.paused && !scrubbing.current && (at >= s.end || at < s.start - 0.25)) {
           pbRef.current.seek(s.start, true);
         }
@@ -238,6 +254,8 @@ export function Player({
         lengthInput.current?.focus();
         lengthInput.current?.select();
       },
+      speedBy: (dir) => onSegments(stepSpeed(segRef.current, dir)),
+      muteSegment: () => onSegments(toggleMute(segRef.current)),
       jumpIn: () => seek(selRef.current.start),
       jumpOut: () => seek(selRef.current.end),
       toggleMute: () => setVol((v) => ({ ...v, muted: !v.muted })),
@@ -259,6 +277,9 @@ export function Player({
 
   const ready = status.kind === "ready";
   const length = Math.max(0, sel.end - sel.start);
+  const speed = speedOf(sel);
+  const segVolume = volumeOf(sel);
+  const altered = speed !== 1;
   // Live stream: while it restarts at a new time, show the nearest filmstrip frame.
   const still = pb.pending !== null && frames.length && duration > 0 ? frames[Math.min(frames.length - 1, Math.floor((pb.pending / duration) * frames.length))] : null;
 
@@ -346,12 +367,12 @@ export function Player({
             </Button>
           </Tooltip>
           <Tooltip label={<>Save frame as PNG <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>S</Kbd></>}>
-            <Button variant="ghost" size="icon" aria-label="Save frame" disabled={!ready} onClick={() => actions.grabFrame()}>
+            <Button variant="ghost" size="icon" className="hidden @xl:inline-flex" aria-label="Save frame" disabled={!ready} onClick={() => actions.grabFrame()}>
               <Camera />
             </Button>
           </Tooltip>
           <Slider
-            className="hidden w-16 @2xl:flex"
+            className="hidden w-16 @3xl:flex"
             aria-label="Volume"
             min={0}
             max={1}
@@ -369,18 +390,18 @@ export function Player({
             <Tooltip label={<>Jump to in <Kbd>Shift</Kbd> <Kbd>I</Kbd></>}>
               <button
                 type="button"
-                className="hidden h-6 rounded-sm px-1 text-xs text-fg-muted tabular hover:bg-hover hover:text-fg disabled:opacity-50 @xl:block"
+                className={cn("hidden h-6 rounded-sm px-1 text-xs text-fg-muted tabular hover:bg-hover hover:text-fg disabled:opacity-50", altered ? "@3xl:block" : "@xl:block")}
                 disabled={!ready}
                 onClick={() => seek(sel.start)}
               >
                 {formatTime(sel.start)}
               </button>
             </Tooltip>
-            <span className="hidden text-xs text-fg-faint @xl:inline">–</span>
+            <span className={cn("hidden text-xs text-fg-faint", altered ? "@3xl:inline" : "@xl:inline")}>–</span>
             <Tooltip label={<>Jump to out <Kbd>Shift</Kbd> <Kbd>O</Kbd></>}>
               <button
                 type="button"
-                className="hidden h-6 rounded-sm px-1 text-xs text-fg-muted tabular hover:bg-hover hover:text-fg disabled:opacity-50 @xl:block"
+                className={cn("hidden h-6 rounded-sm px-1 text-xs text-fg-muted tabular hover:bg-hover hover:text-fg disabled:opacity-50", altered ? "@3xl:block" : "@xl:block")}
                 disabled={!ready}
                 onClick={() => seek(sel.end)}
               >
@@ -393,14 +414,14 @@ export function Player({
               </Button>
             </Tooltip>
             <label className="flex items-center gap-1 px-1 text-xs whitespace-nowrap" title="Segment length">
-              <span className="hidden text-fg-faint @2xl:inline">Length</span>
+              <span className="hidden text-fg-faint @3xl:inline">Length</span>
               <input
                 ref={lengthInput}
-                value={lengthText ?? formatTime(length)}
+                value={lengthText ?? (altered ? `${formatTime(length)} → ${formatTime(outLength(sel))}` : formatTime(length))}
                 disabled={!ready}
                 spellCheck={false}
                 aria-label="Segment length"
-                className="h-6 w-16 rounded-sm border border-transparent bg-transparent px-1 text-right text-xs font-medium text-fg tabular outline-none transition-colors hover:bg-hover focus:border-accent focus:bg-raised"
+                className={cn("h-6 rounded-sm border border-transparent bg-transparent px-1 text-right text-xs font-medium text-fg tabular outline-none transition-colors hover:bg-hover focus:border-accent focus:bg-raised", altered && lengthText === null ? "w-28" : "w-14 @xl:w-16")}
                 onFocus={(e) => {
                   setLengthText(formatTime(length));
                   e.currentTarget.select();
@@ -426,6 +447,63 @@ export function Player({
                 }}
               />
             </label>
+            <DropdownMenu>
+              <Tooltip label={<>Segment speed <Kbd>Shift</Kbd> <Kbd>,</Kbd> <Kbd>Shift</Kbd> <Kbd>.</Kbd></>}>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Segment speed"
+                    disabled={!ready}
+                    className={cn("px-1 tabular", altered && "bg-accent-subtle text-accent hover:bg-accent-subtle hover:text-accent")}
+                  >
+                    {speedText(speed)}
+                  </Button>
+                </DropdownMenuTrigger>
+              </Tooltip>
+              <DropdownMenuContent align="end" className="min-w-24">
+                {SPEEDS.map((v) => (
+                  <DropdownMenuCheckboxItem key={v} checked={v === speed} className="tabular" onCheckedChange={() => onSegments(setSpeed(segRef.current, segRef.current.active, v))}>
+                    {speedText(v)}
+                  </DropdownMenuCheckboxItem>
+                ))}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => onSegments(toggleMute(segRef.current))}>
+                  {segVolume === 0 ? "Unmute segment" : "Mute segment"}
+                  <DropdownMenuShortcut>Shift+M</DropdownMenuShortcut>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Popover>
+              <Tooltip label={<>Segment export volume <Kbd>Shift</Kbd> <Kbd>M</Kbd></>}>
+                <PopoverTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Segment export volume"
+                    disabled={!ready}
+                    className={cn("hidden px-1 @xl:inline-flex", segVolume !== 1 && "bg-accent-subtle text-accent hover:bg-accent-subtle hover:text-accent")}
+                  >
+                    {segVolume === 0 ? <VolumeX /> : <AudioLines />}
+                    {segVolume !== 1 && segVolume !== 0 && <span className="tabular">{Math.round(segVolume * 100)}%</span>}
+                  </Button>
+                </PopoverTrigger>
+              </Tooltip>
+              <PopoverContent className="w-52 p-3">
+                <div className="flex items-center justify-between pb-2 text-xs">
+                  <span className="text-fg-muted">Segment volume</span>
+                  <span className="text-fg tabular">{Math.round(segVolume * 100)}%</span>
+                </div>
+                <Slider
+                  aria-label="Segment volume"
+                  min={0}
+                  max={MAX_VOLUME}
+                  step={0.05}
+                  value={[segVolume]}
+                  onValueChange={([v]) => onSegments(setVolume(segRef.current, segRef.current.active, v ?? 1))}
+                />
+              </PopoverContent>
+            </Popover>
             <Tooltip label={<>Add segment at playhead <Kbd>N</Kbd></>}>
               <Button variant="ghost" size="icon" aria-label="Add segment" disabled={!ready} onClick={() => actions.addSegment()}>
                 <Plus />

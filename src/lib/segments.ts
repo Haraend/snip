@@ -3,13 +3,66 @@
  * least one and exactly one is active (the one the in/out keys and the handles edit).
  * Every function is pure and returns the same object when nothing changes.
  */
-import type { PlanPreview } from "./api.ts";
+import type { PlanPreview, Range } from "./api.ts";
 import { formatMB } from "./time.ts";
 
 export interface Segment {
   start: number;
   end: number;
+  /** Playback speed of the export; absent is 1. */
+  speed?: number;
+  /** Export volume, 0-2; absent is 1. */
+  volume?: number;
 }
+
+/** Speeds the segment menu and the step keys offer. */
+export const SPEEDS = [0.25, 0.5, 0.75, 1, 1.5, 2, 4];
+export const MAX_VOLUME = 2;
+
+export const speedOf = (x: Segment): number => x.speed ?? 1;
+export const volumeOf = (x: Segment): number => x.volume ?? 1;
+/** Length of the segment in the output. */
+export const outLength = (x: Segment): number => (x.end - x.start) / speedOf(x);
+export const isAltered = (x: Segment): boolean => speedOf(x) !== 1 || volumeOf(x) !== 1;
+
+/** The segment with its speed and volume set, leaving them out when they are 1. */
+function styled(x: Segment, speed: number, volume: number): Segment {
+  const { speed: _s, volume: _v, ...rest } = x;
+  return { ...rest, ...(speed !== 1 ? { speed } : {}), ...(volume !== 1 ? { volume } : {}) };
+}
+
+function update(s: Segments, i: number, seg: Segment): Segments {
+  return { ...s, list: s.list.map((x, k) => (k === i ? seg : x)) };
+}
+
+/** Set segment `i`'s speed (clamped to 0.25-4). */
+export function setSpeed(s: Segments, i: number, speed: number): Segments {
+  const x = s.list[i];
+  if (!x || !Number.isFinite(speed)) return s;
+  const v = Math.min(4, Math.max(0.25, Math.round(speed * 100) / 100));
+  return v === speedOf(x) ? s : update(s, i, styled(x, v, volumeOf(x)));
+}
+
+/** The active segment's speed one step down (-1) or up (1) in `SPEEDS`. */
+export function stepSpeed(s: Segments, dir: -1 | 1): Segments {
+  const cur = speedOf(activeOf(s));
+  const next = dir > 0 ? SPEEDS.find((v) => v > cur + 1e-9) : [...SPEEDS].reverse().find((v) => v < cur - 1e-9);
+  return next === undefined ? s : setSpeed(s, s.active, next);
+}
+
+/** Set segment `i`'s export volume (clamped to 0-2). */
+export function setVolume(s: Segments, i: number, volume: number): Segments {
+  const x = s.list[i];
+  if (!x || !Number.isFinite(volume)) return s;
+  const v = Math.min(MAX_VOLUME, Math.max(0, Math.round(volume * 100) / 100));
+  return v === volumeOf(x) ? s : update(s, i, styled(x, speedOf(x), v));
+}
+
+/** Mute the active segment, or give it its full volume back when it is muted. */
+export const toggleMute = (s: Segments): Segments => setVolume(s, s.active, volumeOf(activeOf(s)) === 0 ? 1 : 0);
+
+/** The ranges an export sends: speed and volume only where they are not 1. */
+export const toRanges = (s: Segments): Range[] => s.list.map((x) => ({ start: x.start, end: x.end, ...(x.speed ? { speed: x.speed } : {}), ...(x.volume !== undefined ? { volume: x.volume } : {}) }));
 
 export interface Segments {
   list: Segment[];
@@ -31,7 +84,7 @@ function room(s: Segments, i: number, duration: number): { lo: number; hi: numbe
 function replace(s: Segments, seg: Segment): Segments {
   const cur = activeOf(s);
   if (cur.start === seg.start && cur.end === seg.end) return s;
-  return { ...s, list: s.list.map((x, i) => (i === s.active ? seg : x)) };
+  return update(s, s.active, { ...cur, start: seg.start, end: seg.end });
 }
 
 /** Set the active segment's in point at `t`. Past its end, the segment runs on to the next one. */
@@ -69,7 +122,7 @@ export function move(s: Segments, i: number, delta: number, duration: number): S
   const start = Math.min(Math.max(x.start + delta, lo), Math.max(lo, hi - len));
   const end = start + len > hi ? hi : start + len;
   if (start === x.start && end === x.end) return s;
-  return { ...s, list: s.list.map((y, k) => (k === i ? { start, end } : y)) };
+  return update(s, i, { ...x, start, end });
 }
 
 /**
@@ -85,7 +138,7 @@ export function setLength(s: Segments, i: number, seconds: number, duration: num
   const start = Math.max(lo, Math.min(x.start, hi - len));
   const end = start + len > hi ? hi : start + len;
   if (start === x.start && end === x.end) return s;
-  return { ...s, list: s.list.map((y, k) => (k === i ? { start, end } : y)) };
+  return update(s, i, { ...x, start, end });
 }
 
 /** "10", "10.5", "1:30", "1:02:03.5" to seconds; null when it is not a positive time. */
@@ -105,7 +158,7 @@ export function add(s: Segments, t: number, duration: number): Segments | null {
   if (inside >= 0) {
     const x = s.list[inside];
     if (t - x.start < MIN_SEG || x.end - t < MIN_SEG) return null;
-    const list = [...s.list.slice(0, inside), { start: x.start, end: t }, { start: t, end: x.end }, ...s.list.slice(inside + 1)];
+    const list = [...s.list.slice(0, inside), { ...x, start: x.start, end: t }, { ...x, start: t, end: x.end }, ...s.list.slice(inside + 1)];
     return { list, active: inside + 1 };
   }
   const at = s.list.findIndex((x) => x.start > t);
@@ -141,6 +194,7 @@ export const hit = (s: Segments, t: number): number => s.list.findIndex((x) => t
  */
 export function fit(s: Segments, duration: number, was: number): Segments {
   const list = s.list.map((x) => ({
+    ...x,
     start: Math.min(x.start, duration),
     end: Math.abs(x.end - was) < 0.01 || x.end > duration ? duration : x.end,
   }));
