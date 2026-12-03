@@ -1,4 +1,4 @@
-import type { AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
+import type { AudioMode, AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
 import { speedOf, type Segment, volumeOf } from "./segments.ts";
 import { formatBitrate, formatMB } from "./time.ts";
 
@@ -22,18 +22,30 @@ export const DEFAULT_SETTINGS: ExportSettings = {
   gainDb: 0,
   normalize: false,
   container: null,
-  effects: { fadeIn: 0, fadeOut: 0, bars: false, pop: false, sharpen: false, vertical: "off" },
+  audioMode: "mix",
+  effects: { fadeIn: 0, fadeOut: 0, bars: false, pop: false, sharpen: false, aspect: null, fill: "crop" },
 };
 
 export const DEFAULT_TRANSITION: Transition = { style: "cut", seconds: 0.5, scope: "videos" };
 
 export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [], transition: DEFAULT_TRANSITION };
 
+/** Effects from any earlier version: an old `vertical: "crop" | "blur"` becomes a 9:16 aspect with that fill. */
+function migrateEffects(raw: unknown): Effects {
+  const { vertical, ...rest } = (raw ?? {}) as Record<string, unknown>;
+  const e = { ...DEFAULT_SETTINGS.effects, ...rest } as Effects;
+  if ((vertical === "crop" || vertical === "blur") && rest.aspect === undefined) {
+    e.aspect = "9:16";
+    e.fill = vertical;
+  }
+  return e;
+}
+
 /** Saved prefs (or a preset) from any earlier version, with every field present. Old crossfade on -> crossfade, off -> cut. */
 export function migratePrefs(saved: Partial<ExportPrefs> | null | undefined, base: ExportPrefs = DEFAULT_PREFS): ExportPrefs {
   const p = { ...base, ...(saved ?? {}) } as ExportPrefs;
-  p.effects = { ...DEFAULT_SETTINGS.effects, ...(saved?.effects ?? {}) };
-  p.presets = (p.presets ?? []).map((x) => ({ ...x, settings: { ...x.settings, effects: { ...DEFAULT_SETTINGS.effects, ...(x.settings.effects ?? {}) } } }));
+  p.effects = migrateEffects(saved?.effects);
+  p.presets = (p.presets ?? []).map((x) => ({ ...x, settings: { ...DEFAULT_SETTINGS, ...x.settings, effects: migrateEffects(x.settings.effects) } }));
   if (saved?.transition) p.transition = { ...DEFAULT_TRANSITION, ...saved.transition };
   else if (saved?.reelFade) p.transition = { style: saved.reelFade.on ? "crossfade" : "cut", seconds: saved.reelFade.seconds > 0 ? saved.reelFade.seconds : 0.5, scope: "all" };
   else p.transition = base.transition;
@@ -82,12 +94,58 @@ export function effectiveEffects(e: Effects, { copy, tools }: Caps): Effects {
     bars: e.bars && !no.includes("bars"),
     pop: e.pop && !no.includes("pop"),
     sharpen: e.sharpen && !no.includes("sharpen"),
-    vertical: no.includes("vertical") ? "off" : e.vertical,
+    aspect: no.includes("aspect") ? null : validAspect(e.aspect),
+    fill: e.fill,
   };
 }
 
-/** How many effects are on. */
-export const effectCount = (e: Effects): number => (e.fadeIn > 0 ? 1 : 0) + (e.fadeOut > 0 ? 1 : 0) + (e.bars ? 1 : 0) + (e.pop ? 1 : 0) + (e.sharpen ? 1 : 0) + (e.vertical !== "off" ? 1 : 0);
+// ---------- aspect ratio ----------
+
+export const ASPECTS = ["16:9", "21:9", "4:3", "1:1", "4:5", "9:16"];
+
+/** "W:H" as numbers, or null when it is not positive numbers within 4:1 to 1:4. */
+export function parseAspect(a: string | null | undefined): { w: number; h: number } | null {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)\s*$/.exec(a ?? "");
+  if (!m) return null;
+  const w = Number(m[1]);
+  const h = Number(m[2]);
+  const r = w / h;
+  return w > 0 && h > 0 && r >= 0.25 - 1e-9 && r <= 4 + 1e-9 ? { w, h } : null;
+}
+
+/** The aspect if it is usable, else null (source shape). */
+export const validAspect = (a: string | null | undefined): string | null => (parseAspect(a) ? (a as string).replace(/\s+/g, "") : null);
+
+/** The next (1) or previous (-1) preset shape, wrapping through the source shape; a custom shape steps to the first or last. */
+export function cycleAspect(current: string | null, dir: 1 | -1): string | null {
+  const all: (string | null)[] = [null, ...ASPECTS];
+  const at = all.indexOf(current);
+  if (at < 0) return dir === 1 ? all[0] : all[all.length - 1];
+  return all[(at + dir + all.length) % all.length];
+}
+
+const evenDown = (n: number) => Math.max(2, Math.floor(n / 2 + 1e-6) * 2);
+
+/** The frame after the aspect step. Crop: the largest even box of that shape inside the picture. Blur: the short side stays, the long side is capped at the source's long side. */
+export function aspectFrame(f: { w: number; h: number }, aspect: string | null, fill: Effects["fill"]): { w: number; h: number } {
+  const a = parseAspect(aspect);
+  if (!a) return f;
+  const r = a.w / a.h;
+  if (fill === "crop") return f.w / f.h > r ? { w: evenDown(f.h * r), h: evenDown(f.h) } : { w: evenDown(f.w), h: evenDown(f.w / r) };
+  const short = Math.min(f.w, f.h);
+  const long = Math.max(f.w, f.h);
+  let w = r >= 1 ? short * r : short;
+  let h = r >= 1 ? short : short / r;
+  const over = Math.max(w, h);
+  if (over > long) {
+    w = (w * long) / over;
+    h = (h * long) / over;
+  }
+  return { w: evenDown(w), h: evenDown(h) };
+}
+
+/** How many effects of the Effects tab are on. The aspect ratio is a picture setting (Video tab, next to crop) and does not count. */
+export const effectCount = (e: Effects): number => (e.fadeIn > 0 ? 1 : 0) + (e.fadeOut > 0 ? 1 : 0) + (e.bars ? 1 : 0) + (e.pop ? 1 : 0) + (e.sharpen ? 1 : 0);
 
 /** The transition to send, or undefined for a plain cut (also for stream copy and styles this build cannot make). */
 export function effectiveTransition(t: Transition, { copy, tools }: Caps, scope: Transition["scope"] = t.scope): Transition | undefined {
@@ -125,7 +183,8 @@ const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof ExportSettings)[];
 export function settingsOf(p: ExportSettings): ExportSettings {
   const out: Record<string, unknown> = {};
   for (const k of KEYS) out[k] = p[k];
-  out.effects = { ...DEFAULT_SETTINGS.effects, ...p.effects };
+  const e = { ...DEFAULT_SETTINGS.effects, ...p.effects };
+  out.effects = { fadeIn: e.fadeIn, fadeOut: e.fadeOut, bars: e.bars, pop: e.pop, sharpen: e.sharpen, aspect: e.aspect, fill: e.fill };
   return out as unknown as ExportSettings;
 }
 
@@ -133,7 +192,7 @@ export function sameSettings(a: ExportSettings, b: ExportSettings): boolean {
   return JSON.stringify(settingsOf(a)) === JSON.stringify(settingsOf(b));
 }
 
-export const BUILTIN_PRESETS: SavedPreset[] = [10, 50, 500].map((mb) => ({
+export const BUILTIN_PRESETS: SavedPreset[] = [8, 10, 20, 50, 500].map((mb) => ({
   name: `Under ${mb} MB`,
   settings: { ...DEFAULT_SETTINGS, goal: { kind: "size", mb } },
 }));
@@ -148,7 +207,7 @@ export const FORMATS: { value: Format; label: string; codec: "h264" | "h265" | "
   { value: "m4a", label: "M4A", codec: null },
 ];
 
-export const NOT_IN_BUILD = "not in this ffmpeg build";
+export const NOT_IN_BUILD = "Not in this ffmpeg build";
 
 /** Containers a format can go in, the format's own first. Mirrors `containers_for` in plan.rs. */
 export function containersFor(f: Format): Container[] {
@@ -190,18 +249,22 @@ export function trackLabel(t: AudioTrack, i: number): string {
   return [`Track ${i + 1}`, audioCodecName(t.codec), channelName(t.channels), t.title].filter(Boolean).join(" · ");
 }
 
-/** Compact state of the track menu: All tracks, Tracks 1+3, Track 2, No audio. */
-export function trackSummary(count: number, ticked: number[]): string {
+/** Compact state of the track menu: All tracks, Tracks 1+3, Track 2, No audio; with a mode, several tracks add · mixed or · separate (`short` drops the word Tracks). */
+export function trackSummary(count: number, ticked: number[], mode?: AudioMode, short = false): string {
   const sel = [...new Set(ticked)].filter((i) => i < count).sort((a, b) => a - b);
   if (count === 0 || sel.length === 0) return "No audio";
   if (sel.length === 1) return count === 1 ? "Track 1" : `Track ${sel[0] + 1}`;
-  if (sel.length === count) return "All tracks";
-  return `Tracks ${sel.map((i) => i + 1).join("+")}`;
+  const nums = sel.map((i) => i + 1).join("+");
+  const what = sel.length === count ? (short ? "All" : "All tracks") : short ? nums : `Tracks ${nums}`;
+  return mode ? `${what} · ${mode === "mix" ? "mixed" : "separate"}` : what;
 }
+
+/** How many tracks are really ticked (ticks past the file's tracks do not count). */
+export const tickedCount = (count: number, ticked: number[]): number => new Set(ticked.filter((i) => i < count)).size;
 
 export const allTracks = (probe: Probe | null | undefined) => (probe?.audio ?? []).map((_, i) => i);
 
-/** Output size of the picture after crop and rotation, before scaling. */
+/** Size of the picture after crop and rotation, before the aspect step and scaling. */
 export function framedSize(probe: Probe | null | undefined, s: ExportSettings): { w: number; h: number } | null {
   const v = probe?.video;
   if (!v) return null;
@@ -213,6 +276,12 @@ export function framedSize(probe: Probe | null | undefined, s: ExportSettings): 
     h = Math.max(2, (h - s.crop.top - s.crop.bottom) & ~1);
   }
   return s.rotate === 90 || s.rotate === 270 ? { w: h, h: w } : { w, h };
+}
+
+/** Size of the picture after crop, rotation and the aspect step (what resolution is chosen against). */
+export function outputFrame(probe: Probe | null | undefined, s: ExportSettings): { w: number; h: number } | null {
+  const f = framedSize(probe, s);
+  return f && aspectFrame(f, s.effects.aspect, s.effects.fill);
 }
 
 export const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
@@ -228,3 +297,9 @@ export function summaryText(s: PlanPreview["summary"] | undefined, goalKind: Exp
   const parts = copy ? [dims, fps, est, "stream copy"] : gif ? [dims, fps] : [dims, fps, showRate ? rate : null, est, encoder];
   return parts.filter(Boolean).join(" · ");
 }
+
+/** "720p" for the short side of the planned frame, or null. */
+export const resolvedResolution = (s: PlanPreview["summary"] | undefined): string | null => (s?.width && s.height ? `${Math.min(s.width, s.height)}p` : null);
+
+/** "30 fps" for the planned frame rate, or null. */
+export const resolvedFps = (s: PlanPreview["summary"] | undefined): string | null => (s?.fps ? `${Math.round(s.fps * 100) / 100} fps` : null);

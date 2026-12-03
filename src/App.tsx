@@ -233,7 +233,7 @@ export default function App() {
     (async () => {
       const i = await api.appInfo();
       setInfo(i);
-      setPrefsState(migratePrefs(i.settings.export, { ...DEFAULT_PREFS, goal: { kind: "size", mb: i.sizePresets[0]?.mb ?? 10 } }));
+      setPrefsState(migratePrefs(i.settings.export));
       // A file opened from the command line may already have set its own folder.
       if (!mediaRef.current) void loadList(i.folders[0] ?? i.exportDir);
       await recheck();
@@ -464,6 +464,10 @@ export default function App() {
         "<": () => p.speedBy(-1),
         ">": () => p.speedBy(1),
         t: () => exporter.current?.openTracks(),
+        T: () => exporter.current?.toggleAudioMode(),
+        a: () => exporter.current?.cycleAspect(1),
+        A: () => exporter.current?.cycleAspect(-1),
+        b: () => exporter.current?.toggleFill(),
         Home: () => p.toStart(),
         End: () => p.toEnd(),
         ArrowUp: () => p.volumeBy(0.05),

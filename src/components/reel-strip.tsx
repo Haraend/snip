@@ -21,7 +21,8 @@ interface Props {
   summary: string;
   /** What stops Export reel, or null. */
   problem: string | null;
-  busy: boolean;
+  /** Why the plan is not ready yet (not a problem with the reel), or null. */
+  busy: string | null;
   /** Segment count and length of each video, by path, and of the whole export. */
   info: Record<string, { count: number; length: number }>;
   totals: { videos: number; segments: number };
@@ -127,10 +128,12 @@ export function ReelStrip({ reel, missing, transition, unavailable, blocked, onT
             <Trash2 />
           </Button>
         </Tooltip>
-        <Tooltip label={<>Export reel <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>R</Kbd>{summary ? ` · ${summary}` : ""}</>}>
-          <Button variant="primary" size="sm" className="shrink-0" disabled={busy || !!problem} onClick={onExport}>
-            Export reel
-          </Button>
+        <Tooltip label={problem ?? busy ?? <>Export reel <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>R</Kbd>{summary ? ` · ${summary}` : ""}</>}>
+          <span tabIndex={problem || busy ? 0 : undefined} className="inline-flex shrink-0 rounded-md">
+            <Button variant="primary" size="sm" className="shrink-0" disabled={!!busy || !!problem} onClick={onExport}>
+              Export reel
+            </Button>
+          </span>
         </Tooltip>
       </div>
       <div className={cn("min-w-0 truncate text-xs tabular", note ? "text-warning" : "hidden text-fg [@media(min-height:640px)]:block")} title={line}>

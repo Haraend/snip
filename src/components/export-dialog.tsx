@@ -1,8 +1,9 @@
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
-import { Copy, FolderOpen, Link2, Trash2, Unlink2 } from "lucide-react";
+import { Copy, Film, FolderOpen, Gauge, Link2, Monitor, Trash2, Unlink2 } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
-import { AudioTracksMenu } from "@/components/audio-tracks";
+import { AspectCustom, AspectSelect, FillSegmented } from "@/components/aspect-controls";
+import { MODE_LABEL } from "@/components/audio-tracks";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -11,10 +12,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Segmented, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, type AudioCodec, type Channels, type Container, type Effects, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
+import { Why } from "@/components/ui/tooltip";
+import { api, type AudioCodec, type AudioMode, type Channels, type Container, type Effects, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
 import {
-  BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, sameSettings, settingsOf, summaryText,
+  ASPECTS, BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, outputFrame, sameSettings, settingsOf, summaryText, tickedCount, trackLabel,
 } from "@/lib/export-prefs";
+import { audioReasons, COPY_WHY, NO_ASPECT, formatItemWhy, fpsItemWhy, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy, videoCodecWhy } from "@/lib/reasons";
 
 const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel Quick Sync", videotoolbox: "VideoToolbox" };
 const SOFTWARE: Record<string, string> = { "mp4-h264": "libx264", "mp4-h265": "libx265", "mp4-av1": "libsvtav1", "webm-vp9": "libvpx-vp9" };
@@ -91,6 +94,7 @@ export function ExportDialog({
   preview,
   tracks,
   onTracks,
+  mixNote,
   name,
   onName,
   ext,
@@ -111,6 +115,8 @@ export function ExportDialog({
   preview: PlanPreview | null;
   tracks: number[];
   onTracks: (t: number[]) => void;
+  /** Why "separate" comes out as one track, when the plan says so. */
+  mixNote: string | null;
   name: string;
   onName: (n: string) => void;
   ext: string;
@@ -122,7 +128,7 @@ export function ExportDialog({
   const noFx = tools?.unavailableEffects ?? [];
   // Why an effect cannot be set: stream copy, a picture effect on audio, or this ffmpeg build.
   const fxWhy = (key: keyof Effects, picture: boolean): string | undefined =>
-    copy ? "Stream copy" : noFx.includes(key) ? NOT_IN_BUILD : picture && isAudioFormat(prefs.format) ? "Audio only" : undefined;
+    copy ? COPY_WHY : noFx.includes(key) ? NOT_IN_BUILD : picture && isAudioFormat(prefs.format) ? "Audio only" : undefined;
   const fx = (patch: Partial<Effects>) => set({ effects: { ...prefs.effects, ...patch } });
   const [presetName, setPresetName] = useState("");
   const set = (patch: Partial<ExportPrefs>) => onPrefs({ ...prefs, ...patch });
@@ -136,13 +142,22 @@ export function ExportDialog({
   const video = probe?.video ?? null;
   const audioTracks = probe?.audio ?? [];
   const framed = framedSize(probe, prefs);
-  const noPicture = copy || audioFormat;
-  const noVideoCodec = noPicture || gif;
+  const frame = outputFrame(probe, prefs);
+  const aspect = prefs.effects.aspect;
+  const noPictureWhy = pictureWhy(copy, prefs.format);
+  const noCodecWhy = videoCodecWhy(copy, prefs.format);
+  const noPicture = !!noPictureWhy;
+  const noVideoCodec = !!noCodecWhy;
+  const nTicked = tickedCount(audioTracks.length, tracks);
+  const several = nTicked >= 2;
+  const noSeparate = separateWhy(prefs.format);
+  const trackReason = tracksWhy(audioTracks.length, gif);
+  const audio = audioReasons({ gif, sourceTracks: audioTracks.length, ticked: nTicked, copy, format: prefs.format, audioCodec: prefs.audioCodec });
   const mode = g.kind === "size" ? "size" : g.kind === "bitrate" ? "bitrate" : g.kind === "copy" ? "copy" : "quality";
   const crf = g.kind === "crf" ? g.value : g.kind === "quality" ? LEVEL_CRF[g.level] : 23;
   const cpu = (s?.encoder ?? "CPU") === "CPU";
   const passReason = copy
-    ? "Stream copy"
+    ? COPY_WHY
     : !fmt?.codec
       ? `${fmt?.label ?? "This format"} has no video encoder`
       : fmt.codec === "av1"
@@ -166,21 +181,20 @@ export function ExportDialog({
 
   const setWidth = (w: number | null) => {
     if (w == null) return set({ width: null, height: locked ? null : prefs.height, resolution: "auto" });
-    set({ width: w, height: locked && framed ? even((w * framed.h) / framed.w) : prefs.height });
+    set({ width: w, height: locked && frame ? even((w * frame.h) / frame.w) : prefs.height });
   };
   const setHeight = (h: number | null) => {
     if (h == null) return set({ height: null, width: locked ? null : prefs.width, resolution: "auto" });
-    set({ height: h, width: locked && framed ? even((h * framed.w) / framed.h) : prefs.width });
+    set({ height: h, width: locked && frame ? even((h * frame.w) / frame.h) : prefs.width });
   };
   const customSize = prefs.width != null || prefs.height != null;
-  const srcShort = framed ? Math.min(framed.w, framed.h) : 0;
+  const srcShort = frame ? Math.min(frame.w, frame.h) : 0;
   const srcFps = video ? Math.round(video.fps) : 0;
   const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
 
   const containers = containersFor(prefs.format);
   const defaultContainer = containers[0];
   const container: Container | null = prefs.container ?? defaultContainer ?? null;
-  const audioOff = tracks.length === 0 || gif;
   const filtered = tracks.length > 1 || prefs.gainDb !== 0 || prefs.normalize || prefs.channels !== "auto";
 
   const all = [...BUILTIN_PRESETS, ...prefs.presets];
@@ -224,19 +238,23 @@ export function ExportDialog({
             <TabsContent value="video" className="flex flex-col divide-y divide-line outline-none">
               <Row label="Codec">
                 <Select value={prefs.format} onValueChange={(v) => set({ format: v as Format, container: null })}>
-                  <SelectTrigger>
+                  <SelectTrigger icon={Film}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {FORMATS.map((f) => (
-                      <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value) || (joined && f.value === "gif")} description={unavailable.get(f.value) ? NOT_IN_BUILD : joined && f.value === "gif" ? "not when joining" : undefined}>
-                        {f.label}
-                      </SelectItem>
-                    ))}
+                    {FORMATS.map((f) => {
+                      const why = formatItemWhy(f.value, unavailable.get(f.value), joined);
+                      return (
+                        <SelectItem key={f.value} value={f.value} disabled={!!why} description={why}>
+                          {f.label}
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
               </Row>
-              <Row label="Encoder" hint={noVideoCodec ? undefined : hw.length === 0 ? "No GPU encoder for this codec" : s ? `Using ${s.encoder}` : undefined}>
+              <Row label="Encoder" hint={noCodecWhy ?? (hw.length === 0 ? "No GPU encoder for this codec" : s ? `Using ${s.encoder}` : undefined)}>
+                <Why reason={noCodecWhy}>
                 <Select value={prefs.encoder} onValueChange={(v) => set({ encoder: v })} disabled={noVideoCodec}>
                   <SelectTrigger>
                     <SelectValue />
@@ -251,14 +269,15 @@ export function ExportDialog({
                     <SelectItem value="cpu">CPU · {SOFTWARE[prefs.format] ?? "software"}</SelectItem>
                   </SelectContent>
                 </Select>
+                </Why>
               </Row>
-              <Row label="Rate control">
+              <Row label="Rate control" hint={audioFormat ? "Quality: audio only" : undefined}>
                 <Segmented
                   value={mode}
                   onValueChange={setMode}
                   options={[
                     { value: "size", label: "Target size" },
-                    { value: "quality", label: "Quality", disabled: audioFormat },
+                    { value: "quality", label: "Quality", disabled: audioFormat, why: "Audio only" },
                     { value: "bitrate", label: "Bitrate" },
                     { value: "copy", label: "Stream copy" },
                   ]}
@@ -292,142 +311,213 @@ export function ExportDialog({
                   </div>
                 )}
               </Row>
-              <Row label="Speed">
-                <Segmented
-                  value={prefs.speed}
-                  onValueChange={(v) => set({ speed: v })}
-                  className={noVideoCodec ? "pointer-events-none opacity-50" : undefined}
-                  options={[
-                    { value: "fastest", label: "Fastest" },
-                    { value: "balanced", label: "Balanced" },
-                    { value: "smallest", label: "Smallest" },
-                  ]}
-                />
+              <Row label="Speed" hint={noCodecWhy}>
+                <Why reason={noCodecWhy}>
+                  <Segmented
+                    value={prefs.speed}
+                    onValueChange={(v) => set({ speed: v })}
+                    disabled={noVideoCodec}
+                    className="w-full"
+                    options={[
+                      { value: "fastest", label: "Fastest" },
+                      { value: "balanced", label: "Balanced" },
+                      { value: "smallest", label: "Smallest" },
+                    ]}
+                  />
+                </Why>
               </Row>
               <Row label="Passes" hint={passReason}>
-                <Segmented
-                  value={passReason ? "1" : String(prefs.passes)}
-                  onValueChange={(v) => set({ passes: v === "2" ? 2 : 1 })}
-                  className={passReason ? "pointer-events-none opacity-50" : undefined}
-                  options={[
-                    { value: "1", label: "1 pass" },
-                    { value: "2", label: "2 passes" },
-                  ]}
-                />
+                <Why reason={passReason}>
+                  <Segmented
+                    value={passReason ? "1" : String(prefs.passes)}
+                    onValueChange={(v) => set({ passes: v === "2" ? 2 : 1 })}
+                    disabled={!!passReason}
+                    className="w-full"
+                    options={[
+                      { value: "1", label: "1 pass" },
+                      { value: "2", label: "2 passes" },
+                    ]}
+                  />
+                </Why>
               </Row>
-              <Row label="Resolution" hint={framed ? `Source ${framed.w}×${framed.h}` : undefined}>
+              <Row label="Resolution" hint={noPictureWhy ?? (frame ? `Frame ${frame.w}×${frame.h}` : undefined)}>
                 <div className="flex items-center gap-2">
+                <Why reason={noPictureWhy} className="w-32 shrink-0">
                 <Select
                   value={customSize ? "custom" : prefs.resolution}
                   onValueChange={(v) => set({ resolution: v, width: null, height: null })}
                   disabled={noPicture}
                 >
-                  <SelectTrigger className="w-32 shrink-0">
+                  <SelectTrigger icon={Monitor}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="auto" description="Fits the goal">
+                      Auto
+                    </SelectItem>
                     <SelectItem value="source">Source</SelectItem>
-                    {RESOLUTIONS.map((r) => (
-                      <SelectItem key={r} value={r} disabled={srcShort > 0 && Number(r) > srcShort}>
-                        {r}p
-                      </SelectItem>
-                    ))}
+                    {RESOLUTIONS.map((r) => {
+                      const why = resolutionItemWhy(r, srcShort);
+                      return (
+                        <SelectItem key={r} value={r} disabled={!!why} description={why}>
+                          {r}p
+                        </SelectItem>
+                      );
+                    })}
                     {customSize && <SelectItem value="custom">Custom</SelectItem>}
                   </SelectContent>
                 </Select>
-                  <NumberInput className="w-20 shrink-0" aria-label="Width" placeholder="Width" disabled={noPicture} value={prefs.width} onChange={setWidth} onBlur={() => prefs.width && set({ width: even(prefs.width) })} />
+                </Why>
+                  <Why reason={noPictureWhy} className="w-20 shrink-0">
+                    <NumberInput aria-label="Width" placeholder="Width" disabled={noPicture} value={prefs.width} onChange={setWidth} onBlur={() => prefs.width && set({ width: even(prefs.width) })} />
+                  </Why>
                   <span className="text-xs text-fg-faint">×</span>
-                  <NumberInput className="w-20 shrink-0" aria-label="Height" placeholder="Height" disabled={noPicture || gif} value={prefs.height} onChange={setHeight} onBlur={() => prefs.height && set({ height: even(prefs.height) })} />
-                  <Button variant="ghost" size="icon" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} disabled={noPicture || gif} onClick={() => setLocked(!locked)}>
-                    {locked ? <Link2 /> : <Unlink2 />}
-                  </Button>
+                  <Why reason={noPictureWhy ?? (gif ? "GIF sizes by width" : null)} className="w-20 shrink-0">
+                    <NumberInput aria-label="Height" placeholder="Height" disabled={noPicture || gif} value={prefs.height} onChange={setHeight} onBlur={() => prefs.height && set({ height: even(prefs.height) })} />
+                  </Why>
+                  <Why reason={noPictureWhy ?? (gif ? "GIF sizes by width" : null)}>
+                    <Button variant="ghost" size="icon" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} disabled={noPicture || gif} onClick={() => setLocked(!locked)}>
+                      {locked ? <Link2 /> : <Unlink2 />}
+                    </Button>
+                  </Why>
                 </div>
               </Row>
-              <Row label="Frame rate" hint={video ? `Source ${Math.round(video.fps * 100) / 100} fps` : undefined}>
+              <Row label="Frame rate" hint={noPictureWhy ?? (video ? `Source ${Math.round(video.fps * 100) / 100} fps` : undefined)}>
                 <div className="flex items-center gap-2">
+                <Why reason={noPictureWhy} className="w-32 shrink-0">
                 <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => set({ fps: v })} disabled={noPicture}>
-                  <SelectTrigger className="w-32 shrink-0">
+                  <SelectTrigger icon={Gauge}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="auto" description="Fits the goal">
+                      Auto
+                    </SelectItem>
                     <SelectItem value="source">Source</SelectItem>
-                    {FRAME_RATES.map((f) => (
-                      <SelectItem key={f} value={f} disabled={srcFps > 0 && Number(f) > srcFps}>
-                        {f} fps
-                      </SelectItem>
-                    ))}
+                    {FRAME_RATES.map((f) => {
+                      const why = fpsItemWhy(f, srcFps);
+                      return (
+                        <SelectItem key={f} value={f} disabled={!!why} description={why}>
+                          {f} fps
+                        </SelectItem>
+                      );
+                    })}
                     {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
                   </SelectContent>
                 </Select>
-                  <NumberInput
-                    className="w-20 shrink-0"
-                    aria-label="Custom frame rate"
-                    placeholder="Custom"
-                    disabled={noPicture}
-                    value={customFps ? Number(prefs.fps) : null}
-                    onChange={(v) => set({ fps: v == null ? "auto" : String(srcFps > 0 ? Math.min(v, srcFps) : v) })}
-                  />
+                </Why>
+                  <Why reason={noPictureWhy} className="w-20 shrink-0">
+                    <NumberInput
+                      aria-label="Custom frame rate"
+                      placeholder="Custom"
+                      disabled={noPicture}
+                      value={customFps ? Number(prefs.fps) : null}
+                      onChange={(v) => set({ fps: v == null ? "auto" : String(srcFps > 0 ? Math.min(v, srcFps) : v) })}
+                    />
+                  </Why>
                   <span className="text-xs text-fg-muted">fps</span>
                 </div>
               </Row>
-              <Row label="Rotate">
-                <Segmented
-                  value={String(prefs.rotate)}
-                  onValueChange={(v) => set({ rotate: Number(v) as 0 })}
-                  className={noVideoCodec ? "pointer-events-none opacity-50" : undefined}
-                  options={["0", "90", "180", "270"].map((r) => ({ value: r, label: `${r}°` }))}
-                />
+              <Row label="Rotate" hint={noCodecWhy}>
+                <Why reason={noCodecWhy}>
+                  <Segmented
+                    value={String(prefs.rotate)}
+                    onValueChange={(v) => set({ rotate: Number(v) as 0 })}
+                    disabled={noVideoCodec}
+                    className="w-full"
+                    options={["0", "90", "180", "270"].map((r) => ({ value: r, label: `${r}°` }))}
+                  />
+                </Why>
               </Row>
-              <Row label="Flip">
-                <div className="flex h-7 items-center gap-4 text-xs text-fg">
-                  <label className="flex items-center gap-2">
-                    <Checkbox checked={prefs.flipH} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipH: v === true })} />
-                    Horizontal
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <Checkbox checked={prefs.flipV} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipV: v === true })} />
-                    Vertical
-                  </label>
-                </div>
+              <Row label="Flip" hint={noCodecWhy}>
+                <Why reason={noCodecWhy} className="self-start">
+                  <div className="flex h-7 items-center gap-4 text-xs text-fg">
+                    <label className="flex items-center gap-2">
+                      <Checkbox checked={prefs.flipH} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipH: v === true })} />
+                      Horizontal
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <Checkbox checked={prefs.flipV} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipV: v === true })} />
+                      Vertical
+                    </label>
+                  </div>
+                </Why>
               </Row>
-              <Row label="Crop" hint={prefs.crop && framed ? `Result ${framed.w}×${framed.h}` : "Pixels from each edge"}>
+              <Row label="Crop" hint={noCodecWhy ?? (prefs.crop && framed ? `Result ${framed.w}×${framed.h}` : "Pixels from each edge")}>
+                <Why reason={noCodecWhy} className="self-start">
+                  <div className="flex items-center gap-2">
+                    {(["left", "top", "right", "bottom"] as const).map((k) => (
+                      <NumberInput key={k} className="w-16" aria-label={`Crop ${k}`} placeholder={k[0].toUpperCase() + k.slice(1)} disabled={noVideoCodec} value={prefs.crop?.[k] || null} onChange={(v) => setCrop(k, v)} />
+                    ))}
+                  </div>
+                </Why>
+              </Row>
+              <Row label="Aspect ratio" hint={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : aspect && frame ? `Result ${frame.w}×${frame.h}` : aspect == null ? NO_ASPECT : undefined)}>
                 <div className="flex items-center gap-2">
-                  {(["left", "top", "right", "bottom"] as const).map((k) => (
-                    <NumberInput key={k} className="w-16" aria-label={`Crop ${k}`} placeholder={k[0].toUpperCase() + k.slice(1)} disabled={noVideoCodec} value={prefs.crop?.[k] || null} onChange={(v) => setCrop(k, v)} />
-                  ))}
+                  <AspectSelect aspect={aspect} fill={prefs.effects.fill} onAspect={(a) => fx({ aspect: a })} reason={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : null)} className="w-32 shrink-0" />
+                  {aspect != null && !ASPECTS.includes(aspect) && <AspectCustom aspect={aspect} onAspect={(a) => fx({ aspect: a })} reason={noPictureWhy} />}
+                  <FillSegmented fill={prefs.effects.fill} onFill={(v) => fx({ fill: v })} reason={noPictureWhy ?? (noFx.includes("aspect") ? NOT_IN_BUILD : aspect == null ? NO_ASPECT : null)} />
                 </div>
               </Row>
             </TabsContent>
 
             <TabsContent value="audio" className="flex flex-col divide-y divide-line outline-none">
-              <Row label="Tracks" hint={audioTracks.length === 0 ? "No audio in this file" : gif ? "GIF has no audio" : undefined}>
-                <AudioTracksMenu tracks={audioTracks} value={tracks} onChange={onTracks} disabled={gif} />
+              <Row label="Tracks" hint={trackReason ?? (several ? (mixNote ?? noSeparate) : undefined)}>
+                {audioTracks.length > 0 && (
+                  <Why reason={trackReason} className="self-start">
+                    <div className="flex min-w-0 flex-col">
+                      {audioTracks.map((t, i) => (
+                        // biome-ignore lint/suspicious/noArrayIndexKey: tracks are positional
+                        <label key={i} className="flex h-7 min-w-0 items-center gap-2 text-xs text-fg">
+                          <Checkbox
+                            checked={tracks.includes(i)}
+                            disabled={!!trackReason}
+                            onCheckedChange={(on) => onTracks(on === true ? [...tracks, i].sort((a, b) => a - b) : tracks.filter((x) => x !== i))}
+                          />
+                          <span className="truncate">{trackLabel(t, i)}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </Why>
+                )}
+                {several && !trackReason && (
+                  <Segmented
+                    value={prefs.audioMode}
+                    onValueChange={(m: AudioMode) => set({ audioMode: m })}
+                    className="self-start"
+                    options={[
+                      { value: "mix", label: MODE_LABEL.mix },
+                      { value: "separate", label: MODE_LABEL.separate, disabled: !!noSeparate, why: noSeparate },
+                    ]}
+                  />
+                )}
               </Row>
-              <Row label="Codec" hint={copy ? "Stream copy" : undefined}>
-                <Select value={prefs.audioCodec} onValueChange={(v) => set({ audioCodec: v as AudioCodec })} disabled={audioOff || copy || prefs.format === "mp3" || prefs.format === "m4a"}>
+              <Row label="Codec" hint={audio.codec}>
+                <Why reason={audio.codec}>
+                <Select value={prefs.audioCodec} onValueChange={(v) => set({ audioCodec: v as AudioCodec })} disabled={!!audio.codec}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="auto">Auto</SelectItem>
                     {(["aac", "opus", "mp3"] as const).map((c) => (
-                      <SelectItem key={c} value={c} disabled={!!container && !containerTakes(container, c)} description={container && !containerTakes(container, c) ? `not in ${CONTAINER_LABEL[container]}` : undefined}>
+                      <SelectItem key={c} value={c} disabled={!!container && !containerTakes(container, c)} description={container && !containerTakes(container, c) ? `Not in ${CONTAINER_LABEL[container]}` : undefined}>
                         {{ aac: "AAC", opus: "Opus", mp3: "MP3" }[c]}
                       </SelectItem>
                     ))}
-                    <SelectItem value="copy" disabled={filtered || joined} description={joined ? "not when joining" : filtered ? "one track, no processing" : undefined}>
+                    <SelectItem value="copy" disabled={filtered || joined} description={joined ? "Not when joining" : filtered ? "One track, no processing" : undefined}>
                       Copy
                     </SelectItem>
                   </SelectContent>
                 </Select>
+                </Why>
               </Row>
-              <Row label="Bitrate">
+              <Row label="Bitrate" hint={audio.bitrate}>
+                <Why reason={audio.bitrate}>
                 <Select
                   value={prefs.audioKbps ? String(prefs.audioKbps) : "auto"}
                   onValueChange={(v) => set({ audioKbps: v === "auto" ? null : Number(v) })}
-                  disabled={audioOff || copy || prefs.audioCodec === "copy"}
+                  disabled={!!audio.bitrate}
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -441,68 +531,71 @@ export function ExportDialog({
                     ))}
                   </SelectContent>
                 </Select>
+                </Why>
               </Row>
-              <Row label="Channels">
-                <Segmented
-                  value={prefs.channels}
-                  onValueChange={(v: Channels) => set({ channels: v })}
-                  className={audioOff || prefs.audioCodec === "copy" ? "pointer-events-none opacity-50" : undefined}
-                  options={[
-                    { value: "auto", label: "Auto" },
-                    { value: "stereo", label: "Stereo" },
-                    { value: "mono", label: "Mono" },
-                  ]}
-                />
+              <Row label="Channels" hint={audio.filters}>
+                <Why reason={audio.filters}>
+                  <Segmented
+                    value={prefs.channels}
+                    onValueChange={(v: Channels) => set({ channels: v })}
+                    disabled={!!audio.filters}
+                    className="w-full"
+                    options={[
+                      { value: "auto", label: "Auto" },
+                      { value: "stereo", label: "Stereo" },
+                      { value: "mono", label: "Mono" },
+                    ]}
+                  />
+                </Why>
               </Row>
-              <Row label="Gain" hint={prefs.audioCodec === "copy" ? "Not with Copy" : undefined}>
-                <div className="flex h-7 items-center gap-3">
-                  <Slider min={-20} max={20} step={0.5} value={[prefs.gainDb]} disabled={audioOff || prefs.audioCodec === "copy"} onValueChange={([v]) => set({ gainDb: v })} />
-                  <span className="w-16 shrink-0 text-right text-xs text-fg tabular">{prefs.gainDb > 0 ? "+" : ""}{prefs.gainDb} dB</span>
-                </div>
+              <Row label="Gain" hint={audio.filters}>
+                <Why reason={audio.filters}>
+                  <div className="flex h-7 min-w-0 flex-1 items-center gap-3">
+                    <Slider min={-20} max={20} step={0.5} value={[prefs.gainDb]} disabled={!!audio.filters} onValueChange={([v]) => set({ gainDb: v })} />
+                    <span className="w-16 shrink-0 text-right text-xs text-fg tabular">{prefs.gainDb > 0 ? "+" : ""}{prefs.gainDb} dB</span>
+                  </div>
+                </Why>
               </Row>
-              <Row label="Normalise loudness" hint="−16 LUFS">
-                <Switch checked={prefs.normalize} disabled={audioOff || prefs.audioCodec === "copy"} onCheckedChange={(v) => set({ normalize: v })} />
+              <Row label="Normalise loudness" hint={audio.filters ?? "−16 LUFS"}>
+                <Why reason={audio.filters} className="self-start">
+                  <Switch checked={prefs.normalize} disabled={!!audio.filters} onCheckedChange={(v) => set({ normalize: v })} />
+                </Why>
               </Row>
             </TabsContent>
 
             <TabsContent value="effects" className="flex flex-col divide-y divide-line outline-none">
               <Row label="Fade in" hint={fxWhy("fadeIn", false)}>
-                <SecondsInput label="Fade in seconds" value={prefs.effects.fadeIn} disabled={!!fxWhy("fadeIn", false)} onChange={(v) => fx({ fadeIn: v })} />
+                <Why reason={fxWhy("fadeIn", false)} className="self-start"><SecondsInput label="Fade in seconds" value={prefs.effects.fadeIn} disabled={!!fxWhy("fadeIn", false)} onChange={(v) => fx({ fadeIn: v })} /></Why>
               </Row>
               <Row label="Fade out" hint={fxWhy("fadeOut", false)}>
-                <SecondsInput label="Fade out seconds" value={prefs.effects.fadeOut} disabled={!!fxWhy("fadeOut", false)} onChange={(v) => fx({ fadeOut: v })} />
+                <Why reason={fxWhy("fadeOut", false)} className="self-start"><SecondsInput label="Fade out seconds" value={prefs.effects.fadeOut} disabled={!!fxWhy("fadeOut", false)} onChange={(v) => fx({ fadeOut: v })} /></Why>
               </Row>
               <Row label="Cinematic bars" hint={fxWhy("bars", true)}>
                 <div className="flex h-7 items-center">
-                  <Switch aria-label="Cinematic bars" checked={prefs.effects.bars} disabled={!!fxWhy("bars", true)} onCheckedChange={(v) => fx({ bars: v })} />
+                  <Why reason={fxWhy("bars", true)}>
+                    <Switch aria-label="Cinematic bars" checked={prefs.effects.bars} disabled={!!fxWhy("bars", true)} onCheckedChange={(v) => fx({ bars: v })} />
+                  </Why>
                 </div>
               </Row>
               <Row label="Colour boost" hint={fxWhy("pop", true)}>
                 <div className="flex h-7 items-center">
-                  <Switch aria-label="Colour boost" checked={prefs.effects.pop} disabled={!!fxWhy("pop", true)} onCheckedChange={(v) => fx({ pop: v })} />
+                  <Why reason={fxWhy("pop", true)}>
+                    <Switch aria-label="Colour boost" checked={prefs.effects.pop} disabled={!!fxWhy("pop", true)} onCheckedChange={(v) => fx({ pop: v })} />
+                  </Why>
                 </div>
               </Row>
               <Row label="Sharpen" hint={fxWhy("sharpen", true)}>
                 <div className="flex h-7 items-center">
-                  <Switch aria-label="Sharpen" checked={prefs.effects.sharpen} disabled={!!fxWhy("sharpen", true)} onCheckedChange={(v) => fx({ sharpen: v })} />
+                  <Why reason={fxWhy("sharpen", true)}>
+                    <Switch aria-label="Sharpen" checked={prefs.effects.sharpen} disabled={!!fxWhy("sharpen", true)} onCheckedChange={(v) => fx({ sharpen: v })} />
+                  </Why>
                 </div>
-              </Row>
-              <Row label="Vertical 9:16" hint={fxWhy("vertical", true)}>
-                <Segmented
-                  value={prefs.effects.vertical}
-                  onValueChange={(v) => fx({ vertical: v })}
-                  className={fxWhy("vertical", true) ? "pointer-events-none opacity-50" : undefined}
-                  options={[
-                    { value: "off", label: "Off" },
-                    { value: "crop", label: "Crop" },
-                    { value: "blur", label: "Blur fill" },
-                  ]}
-                />
               </Row>
             </TabsContent>
 
             <TabsContent value="output" className="flex flex-col divide-y divide-line outline-none">
-              <Row label="Container" hint={copy ? "Same as source" : audioFormat || gif ? "Set by the codec" : undefined}>
+              <Row label="Container" hint={copy ? COPY_WHY : audioFormat || gif ? "Set by the codec" : undefined}>
+                <Why reason={copy ? COPY_WHY : containers.length === 0 ? "Set by the codec" : null}>
                 <Select
                   value={container ?? "none"}
                   onValueChange={(v) => set({ container: v === defaultContainer ? null : (v as Container) })}
@@ -515,7 +608,7 @@ export function ExportDialog({
                     {containers.map((c) => {
                       const bad = (prefs.audioCodec === "aac" || prefs.audioCodec === "mp3") && !containerTakes(c, prefs.audioCodec) ? prefs.audioCodec.toUpperCase() : prefs.audioCodec === "opus" && !containerTakes(c, "opus") ? "Opus" : null;
                       return (
-                        <SelectItem key={c} value={c} disabled={!!bad} description={bad ? `not with ${bad} audio` : undefined}>
+                        <SelectItem key={c} value={c} disabled={!!bad} description={bad ? `Not with ${bad} audio` : undefined}>
                           {CONTAINER_LABEL[c]}
                         </SelectItem>
                       );
@@ -523,6 +616,7 @@ export function ExportDialog({
                     {containers.length === 0 && <SelectItem value="none">{ext ? ext.toUpperCase() : "None"}</SelectItem>}
                   </SelectContent>
                 </Select>
+                </Why>
               </Row>
               <Row label="File name">
                 <div className="flex">
@@ -565,9 +659,11 @@ export function ExportDialog({
                     <div key={`${builtin}-${p.name}`} className="flex h-8 items-center gap-2">
                       <span className="min-w-0 flex-1 truncate text-sm text-fg">{p.name}</span>
                       {active && <span className="text-2xs text-fg-faint">Current</span>}
-                      <Button size="sm" variant="secondary" disabled={active} onClick={() => set({ ...p.settings })}>
-                        Apply
-                      </Button>
+                      <Why reason={active ? "Already applied" : null}>
+                        <Button size="sm" variant="secondary" disabled={active} onClick={() => set({ ...p.settings })}>
+                          Apply
+                        </Button>
+                      </Why>
                       {builtin ? (
                         <span className="size-6" />
                       ) : (
@@ -581,9 +677,11 @@ export function ExportDialog({
               </div>
               <div className="mt-4 flex items-center gap-2">
                 <Input aria-label="Preset name" placeholder="Preset name" value={presetName} onChange={(e) => setPresetName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && savePreset()} />
-                <Button variant="secondary" disabled={!presetName.trim()} onClick={savePreset}>
-                  Save current
-                </Button>
+                <Why reason={presetName.trim() ? null : "Name the preset first"} className="shrink-0">
+                  <Button variant="secondary" disabled={!presetName.trim()} onClick={savePreset}>
+                    Save current
+                  </Button>
+                </Why>
               </div>
             </TabsContent>
           </DialogBody>
@@ -601,9 +699,11 @@ export function ExportDialog({
             <code className="line-clamp-2 min-w-0 flex-1 font-mono text-2xs break-all text-fg-muted" data-selectable>
               {preview?.command ?? ""}
             </code>
-            <Button variant="ghost" size="icon-sm" aria-label="Copy command" disabled={!preview?.command} onClick={copyCommand}>
-              <Copy />
-            </Button>
+            <Why reason={preview?.command ? null : "No command yet"}>
+              <Button variant="ghost" size="icon-sm" aria-label="Copy command" disabled={!preview?.command} onClick={copyCommand}>
+                <Copy />
+              </Button>
+            </Why>
           </div>
         </DialogFooter>
       </DialogContent>

@@ -1,8 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
-import { CircleCheck, Clipboard, ExternalLink, FolderOpen, SlidersHorizontal, X } from "lucide-react";
+import { CircleCheck, Clipboard, ExternalLink, FolderOpen, Gauge, Film, Monitor, SlidersHorizontal, Target, X } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
+import { AspectCustom, AspectSelect } from "@/components/aspect-controls";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { ExportDialog } from "@/components/export-dialog";
 import { ReelStrip } from "@/components/reel-strip";
@@ -13,12 +14,13 @@ import { Kbd } from "@/components/ui/misc";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Segmented } from "@/components/ui/tabs";
-import { Tooltip } from "@/components/ui/tooltip";
+import { Tooltip, Why } from "@/components/ui/tooltip";
 import {
   api, type ClipEntry, errorText, type ExportEvent, type FileFailure, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
-import { allTracks, BUILTIN_PRESETS, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, NOT_IN_BUILD, summaryText } from "@/lib/export-prefs";
+import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, resolvedFps, resolvedResolution, summaryText, tickedCount } from "@/lib/export-prefs";
+import { COPY_WHY, exportWhy, NO_ASPECT, formatItemWhy, formatWhy, fpsItemWhy, mixedAnyway, NO_VIDEO, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy } from "@/lib/reasons";
 import { explainPiece, flatten, length as pieceLength, type Reel, toPieces, total as reelTotal } from "@/lib/reel";
 import { activeOf, batchEstimate, combinePreviews, isAltered, type Segments, toRanges } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
@@ -39,6 +41,12 @@ export interface ExportHandle {
   cancel(): void;
   focusName(): void;
   openTracks(): void;
+  /** Next (1) or previous (-1) aspect ratio preset. */
+  cycleAspect(dir: 1 | -1): void;
+  /** Aspect fill: crop <-> blur. */
+  toggleFill(): void;
+  /** Several tracks: mixed into one <-> kept separate. */
+  toggleAudioMode(): void;
   /** Export the reel. */
   startReel(): void;
   /** Next (1) or previous (-1) transition style. */
@@ -154,10 +162,11 @@ export function ExportBar({
   const copy = prefs.goal.kind === "copy";
   const caps = useMemo(() => ({ copy, tools }), [copy, tools]);
   const unavailableTransitions = tools?.unavailableTransitions ?? [];
-  const blockedTransition = copy ? "Needs re-encoding" : null;
-  const fxCount = effectCount(effectiveEffects(prefs.effects, caps));
+  const blockedTransition = copy ? COPY_WHY : null;
+  const live = effectiveEffects(prefs.effects, caps);
+  const fxCount = effectCount(live);
   // Stream copy would drop what these change.
-  const changesPicture = fxCount > 0 || segments.list.some(isAltered);
+  const changesPicture = fxCount > 0 || live.aspect != null || segments.list.some(isAltered);
   const kind = !multi ? "single" : joined ? "join" : "separate";
   const buildOptions = useCallback(
     (p: ExportPrefs, c: { copy: boolean; tools: ToolsStatus | null }): ExportOptions =>
@@ -239,7 +248,8 @@ export function ExportBar({
     };
   }, [reelCount, ready, reelMissing, reelPieces, reelOptions]);
   const reelProblem = reelMissing ? `${reelMissing.name} not found` : reelPreview?.error ? explainPiece(reelPreview.error, flat) : null;
-  const reelBlocked = !ready || !!job || !!reelProblem || !reelPreview?.summary;
+  const reelBusy = !ready ? "ffmpeg is not ready" : job ? "Export running" : !reelPreview?.summary && !reelProblem ? "Working out the plan" : null;
+  const reelBlocked = !!reelBusy || !!reelProblem;
   const startReel = useCallback(async () => {
     if (reelBlocked) return;
     setFailure(null);
@@ -291,6 +301,7 @@ export function ExportBar({
   }, [onExported]);
 
   const blocked = !media || !ready || !!job || !preview?.summary;
+  const blockedWhy = blocked ? exportWhy({ media: !!media, ready, running: !!job, planning: !preview?.summary, error: preview?.error ?? null }) : null;
   const start = useCallback(
     async (goal?: Goal) => {
       if (blocked || !media || !options) return;
@@ -352,6 +363,20 @@ export function ExportBar({
         nameInput.current?.select();
       },
       openTracks: () => setTracksOpen(true),
+      cycleAspect: (dir) => {
+        const why = pictureWhy(copy, prefs.format);
+        if (why) toast(why);
+        else onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: cycleAspect(prefs.effects.aspect, dir) } });
+      },
+      toggleFill: () => {
+        if (prefs.effects.aspect == null) toast(NO_ASPECT);
+        else onPrefs({ ...prefs, effects: { ...prefs.effects, fill: prefs.effects.fill === "crop" ? "blur" : "crop" } });
+      },
+      toggleAudioMode: () => {
+        const why = tracksWhy(tracks.length, prefs.format === "gif") ?? (tickedCount(tracks.length, ticked) < 2 ? "Needs two or more tracks" : separateWhy(prefs.format));
+        if (why) toast(why);
+        else onPrefs({ ...prefs, audioMode: prefs.audioMode === "mix" ? "separate" : "mix" });
+      },
       startReel: () => void startReel(),
       cycleTransition: (dir) => {
         if (reelCount > 0 || joined) onPrefs({ ...prefs, transition: { ...prefs.transition, style: cycleStyle(prefs.transition.style, dir, unavailableTransitions) } });
@@ -367,7 +392,7 @@ export function ExportBar({
       },
     }),
     // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef is read at call time
-    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, reelCount, unavailableTransitions],
+    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, reelCount, unavailableTransitions, copy, tracks.length, ticked],
   );
 
   const setGoal = (v: string) => {
@@ -383,7 +408,14 @@ export function ExportBar({
   const audioOnly = isAudioFormat(prefs.format);
   const video = probe?.video;
   const srcShort = video ? Math.min(video.width, video.height) : 0;
+  const srcFps = video ? Math.round(video.fps) : 0;
   const s = preview?.summary;
+  const noPicture = pictureWhy(copy, prefs.format);
+  const aspect = prefs.effects.aspect;
+  const nTicked = tickedCount(tracks.length, ticked);
+  const mixNote = mixedAnyway(prefs.audioMode, nTicked, prefs.format, s);
+  const resolvedRes = resolvedResolution(s);
+  const resolvedRate = resolvedFps(s);
   const ext = preview?.ext ?? (copy ? "" : prefs.format === "webm-vp9" ? "webm" : gif ? "gif" : audioOnly ? prefs.format : "mp4");
   const customSize = prefs.width != null || prefs.height != null;
   const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
@@ -411,7 +443,7 @@ export function ExportBar({
                 onTransition={(t) => onPrefs({ ...prefs, transition: t })}
                 summary={reelSummary}
                 problem={reelProblem}
-                busy={reelBlocked && !reelProblem}
+                busy={reelBusy}
                 info={reelInfo}
                 totals={reelTotals}
                 onSelect={onSelectPiece}
@@ -433,7 +465,7 @@ export function ExportBar({
             onTransition={(t) => onPrefs({ ...prefs, transition: t })}
             summary={reelSummary}
             problem={reelProblem}
-            busy={reelBlocked && !reelProblem}
+            busy={reelBusy}
             info={reelInfo}
             totals={reelTotals}
             onSelect={onSelectPiece}
@@ -444,7 +476,7 @@ export function ExportBar({
           />
             ))}
       {result && <ResultRow result={result} onDismiss={() => setResult(null)} />}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         {multi && (
           <Tooltip label={<>One file per segment, or all joined into one <Kbd>Ctrl</Kbd> <Kbd>J</Kbd></>}>
             <Segmented
@@ -489,7 +521,7 @@ export function ExportBar({
           </Select>
         )}
         <Select value={goal} onValueChange={setGoal}>
-          <SelectTrigger className="w-32" aria-label="Goal">
+          <SelectTrigger compact className="w-auto min-w-28.5" icon={Target} aria-label="Goal">
             {prefs.goal.kind === "crf" ? (
               <span className="truncate">CRF {prefs.goal.value}</span>
             ) : prefs.goal.kind === "bitrate" ? (
@@ -529,53 +561,101 @@ export function ExportBar({
             <span className="text-xs text-fg-muted">MB</span>
           </div>
         )}
-        <Select value={prefs.format} onValueChange={(v) => onPrefs({ ...prefs, format: v as Format, container: null })} disabled={copy}>
-          <SelectTrigger className="w-32" aria-label="Format">
-            {copy ? <span className="truncate">Same as source</span> : <SelectValue />}
-          </SelectTrigger>
-          <SelectContent>
-            {FORMATS.map((f) => (
-              <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value) || (joined && f.value === "gif")} description={unavailable.get(f.value) ? NOT_IN_BUILD : joined && f.value === "gif" ? "not when joining" : undefined}>
-                {f.label}
+        <Why reason={formatWhy(copy)} className="w-27">
+          <Select value={prefs.format} onValueChange={(v) => onPrefs({ ...prefs, format: v as Format, container: null })} disabled={copy}>
+            <SelectTrigger compact icon={Film} aria-label="Format">
+              {copy ? <span className="truncate">As source</span> : <SelectValue />}
+            </SelectTrigger>
+            <SelectContent>
+              {FORMATS.map((f) => {
+                const why = formatItemWhy(f.value, unavailable.get(f.value), joined);
+                return (
+                  <SelectItem key={f.value} value={f.value} disabled={!!why} description={why}>
+                    {f.label}
+                  </SelectItem>
+                );
+              })}
+            </SelectContent>
+          </Select>
+        </Why>
+        <Why reason={noPicture} className="w-27.5">
+          <Select
+            value={customSize ? "custom" : prefs.resolution}
+            onValueChange={(v) => onPrefs({ ...prefs, resolution: v, width: null, height: null })}
+            disabled={!!noPicture}
+          >
+            <SelectTrigger compact icon={Monitor} aria-label="Resolution">
+              <span className="truncate tabular">
+                {customSize ? `${prefs.width ?? "auto"}×${prefs.height ?? "auto"}` : prefs.resolution === "auto" ? (resolvedRes ? `Auto · ${resolvedRes}` : "Auto") : prefs.resolution === "source" ? "Source" : `${prefs.resolution}p`}
+              </span>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto" description="Fits the goal">
+                Auto
               </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select
-          value={customSize ? "custom" : prefs.resolution}
-          onValueChange={(v) => onPrefs({ ...prefs, resolution: v, width: null, height: null })}
-          disabled={copy || audioOnly}
-        >
-          <SelectTrigger className="w-20" aria-label="Resolution">
-            {customSize ? <span className="truncate tabular">{`${prefs.width ?? "auto"}×${prefs.height ?? "auto"}`}</span> : <SelectValue />}
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="auto">Auto</SelectItem>
-            <SelectItem value="source">Source</SelectItem>
-            {RESOLUTIONS.map((r) => (
-              <SelectItem key={r} value={r} disabled={srcShort > 0 && Number(r) > srcShort}>
-                {r}p
+              <SelectItem value="source">Source</SelectItem>
+              {RESOLUTIONS.map((r) => {
+                const why = resolutionItemWhy(r, srcShort);
+                return (
+                  <SelectItem key={r} value={r} disabled={!!why} description={why}>
+                    {r}p
+                  </SelectItem>
+                );
+              })}
+              {customSize && <SelectItem value="custom">Custom</SelectItem>}
+            </SelectContent>
+          </Select>
+        </Why>
+        <AspectSelect
+          aspect={aspect}
+          fill={prefs.effects.fill}
+          onAspect={(a) => onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: a } })}
+          reason={noPicture}
+          className="w-25"
+          compact
+        />
+        {aspect != null && !noPicture && !ASPECTS.includes(aspect) && (
+          <AspectCustom aspect={aspect} onAspect={(a) => onPrefs({ ...prefs, effects: { ...prefs.effects, aspect: a } })} reason={noPicture} />
+        )}
+        <Why reason={noPicture} className="w-28">
+          <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => onPrefs({ ...prefs, fps: v })} disabled={!!noPicture}>
+            <SelectTrigger compact icon={Gauge} aria-label="Frame rate">
+              <span className="truncate tabular">
+                {customFps ? `${prefs.fps} fps` : prefs.fps === "auto" ? (resolvedRate ? `Auto · ${resolvedRate}` : "Auto") : prefs.fps === "source" ? "Source" : `${prefs.fps} fps`}
+              </span>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="auto" description="Fits the goal">
+                Auto
               </SelectItem>
-            ))}
-            {customSize && <SelectItem value="custom">Custom</SelectItem>}
-          </SelectContent>
-        </Select>
-        <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => onPrefs({ ...prefs, fps: v })} disabled={copy || audioOnly}>
-          <SelectTrigger className="w-24" aria-label="Frame rate">
-            {customFps ? <span className="truncate tabular">{prefs.fps} fps</span> : <SelectValue />}
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="auto">Auto fps</SelectItem>
-            <SelectItem value="source">Source fps</SelectItem>
-            {FRAME_RATES.map((f) => (
-              <SelectItem key={f} value={f} disabled={!!video && Number(f) > Math.round(video.fps)}>
-                {f} fps
-              </SelectItem>
-            ))}
-            {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
-          </SelectContent>
-        </Select>
-        <AudioTracksMenu className="w-28" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} open={tracksOpen} onOpenChange={setTracksOpen} title="Audio tracks (T)" />
+              <SelectItem value="source">Source</SelectItem>
+              {FRAME_RATES.map((f) => {
+                const why = fpsItemWhy(f, srcFps);
+                return (
+                  <SelectItem key={f} value={f} disabled={!!why} description={why}>
+                    {f} fps
+                  </SelectItem>
+                );
+              })}
+              {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
+            </SelectContent>
+          </Select>
+        </Why>
+        <AudioTracksMenu
+          className="min-w-23"
+          compact
+          tracks={tracks}
+          value={ticked}
+          onChange={setTicked}
+          mode={prefs.audioMode}
+          shownMode={mixNote ? "mix" : prefs.audioMode}
+          note={mixNote}
+          onMode={(m) => onPrefs({ ...prefs, audioMode: m })}
+          format={prefs.format}
+          reason={tracksWhy(tracks.length, gif)}
+          open={tracksOpen}
+          onOpenChange={setTracksOpen}
+        />
       </div>
       {job ? (
         <ProgressRow job={job} onCancel={() => void api.cancelExport(job.id)} />
@@ -600,17 +680,19 @@ export function ExportBar({
             </Tooltip>
           )}
           <div className="ml-auto flex shrink-0 items-center">
-            <Input
-              ref={nameInput}
-              className="w-36 rounded-r-none @3xl:w-48"
-              aria-label="File name"
-              title="File name (F2)"
-              value={name}
-              placeholder={media?.defaultName ?? "File name"}
-              disabled={!media}
-              onChange={(e) => setName(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && void start()}
-            />
+            <Why reason={media ? null : NO_VIDEO}>
+              <Input
+                ref={nameInput}
+                className="w-36 rounded-r-none @3xl:w-48"
+                aria-label="File name"
+                title="File name (F2)"
+                value={name}
+                placeholder={media?.defaultName ?? "File name"}
+                disabled={!media}
+                onChange={(e) => setName(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && void start()}
+              />
+            </Why>
             <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
               {multi && !joined ? "-n" : ""}.{ext || "…"}
             </span>
@@ -625,10 +707,12 @@ export function ExportBar({
                 {fxCount > 0 && <span className="rounded-sm bg-accent-subtle px-1 text-2xs leading-4 font-semibold text-accent tabular">FX {fxCount}</span>}
               </Button>
             </Tooltip>
-            <Tooltip label={<>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
-              <Button variant={reelCount > 0 ? "secondary" : "primary"} className="ml-2" disabled={blocked} onClick={() => void start()}>
-                {reelCount > 0 ? "Export clip" : "Export"}
-              </Button>
+            <Tooltip label={blockedWhy ?? <>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
+              <span tabIndex={blockedWhy ? 0 : undefined} className="ml-2 inline-flex rounded-md">
+                <Button variant={reelCount > 0 ? "secondary" : "primary"} disabled={blocked} onClick={() => void start()}>
+                  {reelCount > 0 ? "Export clip" : "Export"}
+                </Button>
+              </span>
             </Tooltip>
           </div>
         </div>
@@ -645,6 +729,7 @@ export function ExportBar({
         preview={preview}
         tracks={ticked}
         onTracks={setTicked}
+        mixNote={mixNote}
         name={name}
         onName={setName}
         ext={ext}

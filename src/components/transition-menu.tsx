@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Segmented } from "@/components/ui/tabs";
-import { Tooltip } from "@/components/ui/tooltip";
+import { Tooltip, Why } from "@/components/ui/tooltip";
 import type { Transition, TransitionStyle } from "@/lib/api";
 import { NOT_IN_BUILD, styleLabel, TRANSITIONS } from "@/lib/export-prefs";
 import { cn } from "@/lib/utils";
@@ -65,7 +65,6 @@ export function TransitionMenu({
                 role="radio"
                 aria-checked={picked}
                 disabled={off}
-                title={off ? (blocked ?? NOT_IN_BUILD) : undefined}
                 className={cn(
                   "flex h-7 items-center justify-between gap-2 rounded-sm px-2 text-sm outline-none hover:bg-hover focus-visible:bg-hover disabled:pointer-events-none disabled:opacity-50",
                   picked ? "bg-active text-fg" : "text-fg",
@@ -82,7 +81,7 @@ export function TransitionMenu({
         {value.style !== "cut" && (
           <div className="flex h-7 items-center justify-between gap-2 px-2">
             <span className="text-xs text-fg-muted">Length</span>
-            <div className="flex items-center gap-1">
+            <Why reason={blocked} className="gap-1">
               <Input
                 className="h-6 w-14 px-1 text-right tabular"
                 inputMode="decimal"
@@ -93,8 +92,8 @@ export function TransitionMenu({
                 onBlur={(e) => commit(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && commit(e.currentTarget.value)}
               />
-              <span className="text-xs text-fg-muted">s</span>
-            </div>
+              <span className="self-center text-xs text-fg-muted">s</span>
+            </Why>
           </div>
         )}
         {showScope && (

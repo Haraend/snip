@@ -11,19 +11,32 @@ export const SelectValue = S.Value;
 export const triggerClass =
   "flex h-7 w-full items-center justify-between gap-2 rounded-md border border-line-strong bg-raised px-2 text-sm text-fg transition-colors hover:border-fg-faint disabled:pointer-events-none disabled:opacity-50 data-[placeholder]:text-fg-faint [&>span]:truncate";
 
-export function SelectTrigger({ className, children, ...props }: React.ComponentProps<typeof S.Trigger>) {
+/** A small leading icon for a trigger. */
+export function TriggerIcon({ icon: Icon }: { icon: React.ElementType }) {
+  return <Icon className="size-3.5 shrink-0 text-fg-faint" aria-hidden />;
+}
+
+/** Tighter trigger for a dense bar: smaller text and padding, no chevron (the icon and the border say it is a select). */
+export const compactClass = "justify-start gap-1.5 px-1.5 text-xs";
+
+export function SelectTrigger({ className, children, icon, compact, ...props }: React.ComponentProps<typeof S.Trigger> & { icon?: React.ElementType; compact?: boolean }) {
   return (
     <S.Trigger
       className={cn(
         triggerClass,
+        compact && compactClass,
+        icon && !compact && "justify-start",
         className,
       )}
       {...props}
     >
+      {icon && <TriggerIcon icon={icon} />}
       {children}
-      <S.Icon asChild>
-        <ChevronDown className="size-3.5 shrink-0 text-fg-faint" />
-      </S.Icon>
+      {!compact && (
+        <S.Icon asChild>
+          <ChevronDown className={cn("size-3.5 shrink-0 text-fg-faint", icon && "ml-auto")} />
+        </S.Icon>
+      )}
     </S.Trigger>
   );
 }
