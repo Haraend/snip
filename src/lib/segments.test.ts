@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlanPreview } from "./api.ts";
-import { activate, add, batchEstimate, combinePreviews, fit, full, hit, MIN_SEG, move, parseLength, remove, resize, type Segments, setIn, setLength, setOut, step } from "./segments.ts";
+import { activate, add, batchEstimate, combinePreviews, describeEdit, fit, full, hit, MIN_SEG, move, parseLength, remove, resize, type Segments, setIn, setLength, setOut, step } from "./segments.ts";
 
 const D = 100;
 const seg = (list: [number, number][], active = 0): Segments => ({ list: list.map(([start, end]) => ({ start, end })), active });
@@ -258,4 +258,17 @@ test("speed and volume travel with split, move, length, resize and fit", () => {
 test("toRanges sends speed and volume only where they are not 1", () => {
   const s = setVolume(setSpeed(seg([[0, 5], [10, 15], [20, 25]]), 0, 2), 1, 0);
   assert.deepEqual(JSON.parse(JSON.stringify(toRanges(s))), [{ start: 0, end: 5, speed: 2 }, { start: 10, end: 15, volume: 0 }, { start: 20, end: 25 }]);
+});
+
+test("describeEdit names what changed", () => {
+  const a = seg([[0, 10], [20, 30]]);
+  assert.equal(describeEdit(a, activate(a, 1)), null);
+  assert.equal(describeEdit(a, a), null);
+  assert.deepEqual(describeEdit(a, add(a, 40, D)!), { kind: "add", label: "add segment", target: 2 });
+  assert.equal(describeEdit(a, remove(a, 0))?.kind, "remove");
+  assert.deepEqual(describeEdit(a, move(a, 0, 2, D)), { kind: "move", label: "move segment", target: 0 });
+  assert.deepEqual(describeEdit(a, setOut(a, 5, D)), { kind: "trim", label: "trim segment", target: 0 });
+  assert.equal(describeEdit(a, setSpeed(a, 1, 2))?.kind, "speed");
+  assert.equal(describeEdit(a, setVolume(a, 0, 0))?.kind, "volume");
+  assert.equal(describeEdit(a, seg([[1, 11], [21, 31]]))?.kind, "edit");
 });

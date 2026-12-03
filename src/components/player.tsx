@@ -1,4 +1,4 @@
-import { AudioLines, Camera, Film, FolderOpen, ListPlus, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
+import { AudioLines, Camera, Film, FolderOpen, ListPlus, Pause, Play, Plus, Redo2, Repeat, Undo2, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { CropFrame } from "@/components/crop-frame";
 import { EmptyState } from "@/components/shell";
@@ -10,7 +10,7 @@ import { Kbd, Spinner } from "@/components/ui/misc";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { toast } from "sonner";
 import { Slider } from "@/components/ui/slider";
-import { Tooltip } from "@/components/ui/tooltip";
+import { Tooltip, Why } from "@/components/ui/tooltip";
 import { api, errorText, type ExportSettings, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
 import { displaySize, type Frame } from "@/lib/frame";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
@@ -77,6 +77,10 @@ export function Player({
   hasMedia,
   onDuration,
   onSegments,
+  onHold,
+  canUndo,
+  canRedo,
+  onHistory,
   onStatus,
   onOpen,
   onRetry,
@@ -96,6 +100,11 @@ export function Player({
   hasMedia: boolean;
   onDuration: (d: number) => void;
   onSegments: (s: Segments) => void;
+  /** A drag on the timeline starts (true) or ends (false): its edits are one undo step. */
+  onHold: (on: boolean) => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onHistory: (dir: "undo" | "redo") => void;
   onStatus: (s: PlayerStatus) => void;
   onOpen: () => void;
   onRetry: () => void;
@@ -282,6 +291,19 @@ export function Player({
   );
   useImperativeHandle(ref, () => actions, [actions]);
 
+  // A double-click on the crop frame resets it and leaves playback as it was before the first click.
+  const playedBefore = useRef(false);
+  const boxClick = useCallback(() => {
+    playedBefore.current = !video.current?.paused;
+    togglePlay();
+  }, [togglePlay]);
+  const boxDouble = useCallback(() => {
+    const v = video.current;
+    if (!v || v.paused === !playedBefore.current) return;
+    if (playedBefore.current) void v.play().catch(() => {});
+    else v.pause();
+  }, []);
+
   const ready = status.kind === "ready";
   const display = useMemo(() => (info ? displaySize(info) : null), [info]);
   const length = Math.max(0, sel.end - sel.start);
@@ -309,7 +331,7 @@ export function Player({
           onPause={() => setPlaying(false)}
         />
         {still && <img src={fileUrl(still)} alt="" draggable={false} className="pointer-events-none absolute size-full object-contain" />}
-        {ready && display && frameSettings && <CropFrame display={display} settings={frameSettings} onFrame={onFrame} onClick={togglePlay} />}
+        {ready && display && frameSettings && <CropFrame display={display} settings={frameSettings} onFrame={onFrame} onClick={boxClick} onDouble={boxDouble} />}
         {pb.mode === "live" && ready && (
           <span className="pointer-events-none absolute top-2 left-2 rounded-sm bg-overlay px-1 text-2xs text-fg-muted tabular">Preview transcoded · {liveHeight(info)}p</span>
         )}
@@ -353,6 +375,7 @@ export function Player({
           onScrub={(active) => {
             const v = video.current;
             scrubbing.current = active;
+            onHold(active);
             if (!v) return;
             if (active) {
               wasPlaying.current = !v.paused;
@@ -518,6 +541,19 @@ export function Player({
                 <Plus />
               </Button>
             </Tooltip>
+            {(["undo", "redo"] as const).map((dir) => {
+              const can = dir === "undo" ? canUndo : canRedo;
+              const Icon = dir === "undo" ? Undo2 : Redo2;
+              return (
+                <Why key={dir} reason={can ? null : `Nothing to ${dir}`} className="hidden @2xl:inline-flex">
+                  <Tooltip label={dir === "undo" ? <>Undo <Kbd>Ctrl</Kbd> <Kbd>Z</Kbd></> : <>Redo <Kbd>Ctrl</Kbd> <Kbd>Y</Kbd></>}>
+                    <Button variant="ghost" size="icon" aria-label={dir === "undo" ? "Undo" : "Redo"} disabled={!can} onClick={() => onHistory(dir)}>
+                      <Icon />
+                    </Button>
+                  </Tooltip>
+                </Why>
+              );
+            })}
             <Tooltip label={<>{inReel ? "Remove from reel" : "Add to reel"} <Kbd>R</Kbd></>}>
               <Button
                 variant="ghost"

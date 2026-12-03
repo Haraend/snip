@@ -63,23 +63,28 @@ export function SelectLabel({ className, ...props }: React.ComponentProps<typeof
   return <S.Label className={cn("px-2 py-1 text-2xs font-medium text-fg-faint", className)} {...props} />;
 }
 
-/** `description` adds a second, muted line under the label (not shown in the trigger). */
+/** `description` adds a second, muted line under the label (not shown in the trigger). `reason` is why the item is off: small, beside the label, cut short, in full on hover. */
 export function SelectItem({
   className,
   children,
   description,
+  reason,
   ...props
-}: React.ComponentProps<typeof S.Item> & { description?: React.ReactNode }) {
+}: React.ComponentProps<typeof S.Item> & { description?: React.ReactNode; reason?: string | null }) {
   return (
     <S.Item
       className={cn(
-        "relative flex rounded-sm pr-7 pl-2 text-sm text-fg outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover",
+        "relative flex rounded-sm pr-7 pl-2 text-sm whitespace-nowrap text-fg outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-hover",
+        !reason && "data-[disabled]:pointer-events-none",
+        reason && "gap-3",
         description ? "min-h-7 flex-col justify-center py-1" : "h-7 items-center",
         className,
       )}
+      title={reason ?? undefined}
       {...props}
     >
       <S.ItemText>{children}</S.ItemText>
+      {reason && <span className="ml-auto max-w-48 min-w-0 truncate text-2xs text-fg-faint">{reason}</span>}
       {description && <span className="max-w-72 text-2xs text-fg-faint">{description}</span>}
       <S.ItemIndicator className="absolute right-2 flex">
         <Check className="size-3.5 text-fg-muted" />

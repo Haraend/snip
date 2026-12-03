@@ -12,6 +12,8 @@ const CORNERS: { id: Corner; className: string }[] = [
 
 /** Pointer movement (px) under which a press on the box is a click. */
 const CLICK_SLOP = 3;
+/** Longest gap (ms) between two clicks on the box that make a double-click. */
+const DOUBLE_MS = 400;
 /** Narrowest box (px) that still shows its size. */
 const LABEL_MIN = 112;
 
@@ -19,24 +21,28 @@ type Drag = { kind: "move" } | { kind: "size"; corner: Corner };
 
 /**
  * What the export keeps, drawn over the picture: the rest is dimmed. Drag the box to move it, a corner
- * to zoom, double-click to centre. A press on the box without movement is `onClick`. The frame being
- * dragged stays here; `onFrame` gets it on release.
+ * to zoom, double-click to centre. A press on the box without movement is `onClick`; the second of
+ * two is `onDouble` (after the frame is centred) instead. The frame being dragged stays here; `onFrame`
+ * gets it on release.
  */
 export const CropFrame = memo(function CropFrame({
   display,
   settings,
   onFrame,
   onClick,
+  onDouble,
 }: {
   /** The picture as the player shows it, in pixels. */
   display: Size;
   settings: ExportSettings;
   onFrame: (f: Frame) => void;
   onClick: () => void;
+  onDouble: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState<Size>({ w: 0, h: 0 });
   const [live, setLive] = useState<Frame | null>(null);
+  const lastClick = useRef(0);
   const drag = useRef<{ what: Drag; from: Point; start: Frame; at: Frame; moved: boolean; origin: Point; scale: number } | null>(null);
 
   useEffect(() => {
@@ -80,7 +86,17 @@ export const CropFrame = memo(function CropFrame({
     drag.current = null;
     if (!d) return;
     if (d.moved) onFrame(d.at);
-    else if (d.what.kind === "move") onClick();
+    else if (d.what.kind === "move") {
+      const now = performance.now();
+      if (now - lastClick.current < DOUBLE_MS) {
+        lastClick.current = 0;
+        onFrame(FRAME_DEFAULT);
+        onDouble();
+      } else {
+        lastClick.current = now;
+        onClick();
+      }
+    }
     setLive(null);
   };
 
@@ -94,7 +110,6 @@ export const CropFrame = memo(function CropFrame({
           onPointerMove={move}
           onPointerUp={end}
           onPointerCancel={end}
-          onDoubleClick={() => onFrame(FRAME_DEFAULT)}
         >
           {CORNERS.map((c) => (
             <div

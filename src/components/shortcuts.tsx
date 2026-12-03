@@ -30,6 +30,8 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
   {
     title: "Segments",
     items: [
+      [[[mod, "Z"]], "Undo (segments, reel, crop frame)"],
+      [[[mod, "Y"], [mod, "Shift", "Z"]], "Redo"],
       [[["N"]], "Add a segment at the playhead"],
       [[["Delete"], ["Backspace"]], "Delete the active segment"],
       [[["["], ["]"]], "Previous / next segment"],

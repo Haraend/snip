@@ -71,12 +71,12 @@ export function DropdownMenuTickItem({ className, children, checked, ...props }:
   );
 }
 
-/** One of a group of choices; `description` is a second, muted line (the reason when it is disabled). */
-export function DropdownMenuRadioItem({ className, children, description, ...props }: React.ComponentProps<typeof D.RadioItem> & { description?: React.ReactNode }) {
+/** One of a group of choices; `reason` (why it is off) sits beside the label, cut short, in full on hover. */
+export function DropdownMenuRadioItem({ className, children, reason, ...props }: React.ComponentProps<typeof D.RadioItem> & { reason?: string | null }) {
   return (
-    <D.RadioItem className={cn(item, "pr-7", description && "h-auto min-h-7 flex-col items-start justify-center gap-0 py-1", className)} {...props}>
+    <D.RadioItem className={cn(item, "pr-7 whitespace-nowrap", reason && "data-[disabled]:pointer-events-auto", className)} title={reason ?? undefined} {...props}>
       <span>{children}</span>
-      {description && <span className="text-2xs text-fg-faint">{description}</span>}
+      {reason && <span className="ml-auto min-w-0 truncate text-2xs text-fg-faint">{reason}</span>}
       <D.ItemIndicator className="absolute top-2 right-2 flex">
         <Check />
       </D.ItemIndicator>

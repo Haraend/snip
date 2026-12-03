@@ -61,6 +61,8 @@ Ctrl is Cmd on macOS.
 | Shift+I / Shift+O | Jump to in / out |
 | P | Play the active segment on a loop |
 | **Segments** | |
+| Ctrl+Z | Undo the last edit of segments, the reel or the crop frame |
+| Ctrl+Y, Ctrl+Shift+Z | Redo |
 | N | Add a segment at the playhead |
 | Delete, Backspace | Delete the active segment |
 | [ / ] | Previous / next segment (the playhead goes to its start) |
@@ -125,6 +127,7 @@ Single-key shortcuts are ignored while a text field has focus.
 
 - **Under 8 / 10 / 20 / 50 / 500 MB, or a custom size** (MB = 10^6 bytes). The video bitrate comes from the selection length minus the audio, with a 4% margin. CPU x264, x265 and VP9 run two passes by default. The result is then measured: if it is over the limit it is re-encoded at a proportionally lower bitrate (up to 4 more tries; GIFs step down width and fps instead). A file over the target is never delivered. The bitrate never goes above the source's. The preset list is `SIZE_PRESETS` in `src-tauri/src/plan.rs`.
 - **High / medium / low quality**: constant quality (CRF/CQ). The size shown is a rough estimate. The settings dialog takes an exact CRF/CQ number.
+- **Visually lossless**: constant quality at CRF 16 with resolution and frame rate set to Source. It is also a built-in preset. On GPU encoders the same number is the CQ/QP value.
 - **Average bitrate** (settings dialog): a video bitrate in kbps; the size is bitrate × length.
 - **Original quality**: stream copy. The cut starts at the keyframe before the in point. When the selection already fits a size goal, the bar shows **No re-encode**, which runs the copy with one click.
 - **Resolution** Auto / Source / 1440p…360p or a custom width × height (aspect lock, even numbers), and **frame rate** Auto / Source / 60…15 fps or a custom value. Fixed values above the source are disabled with the source's own value as the reason. Frame rate never goes above the source. For a size goal, Auto walks a ladder (source@60 → 1440p60 → 1080p60 → 720p60 → 720p30 → 480p30 → 360p30) and stops at the first step with enough bits per pixel for the codec. The step it picks is shown before you export, in the bar (`Auto · 720p`, `Auto · 30 fps`).
@@ -140,7 +143,7 @@ Single-key shortcuts are ignored while a text field has focus.
 
 How pieces of a join meet. The style, length and scope are in the **Transition** menu of the reel strip, and, for the segments of one video exported as one file, next to the Split / Join switch. They are saved with the export settings. The old Crossfade switch is read once: on becomes Crossfade with its length, off becomes Cut.
 
-- **Style**: Cut (default, no transition), Crossfade, Dip to black, Flash, Whip, Zoom, Glitch. `Alt+C` steps through them (Shift: backwards). A style the ffmpeg build cannot make is disabled with *not in this ffmpeg build*.
+- **Style**: Cut (default, no transition), Crossfade, Dip to black, Flash, Whip, Zoom, Glitch. `Alt+C` steps through them (Shift: backwards). A style the ffmpeg build cannot make is disabled with *Your ffmpeg build doesn't support this*. Under Original quality the whole menu is greyed and says so once.
 - **Length** in seconds, 0.5 by default. Crossfade, Dip to black, Flash, Whip and Zoom overlap the two neighbouring pieces by the length, so the output lasts the sum of the pieces minus one length per transition. Cut and Glitch do not overlap; the shown length comes from the plan when there is one, else from an estimate.
 - **Scope**: *Between videos* (default) applies the transition only where the reel changes video; *Every segment* also applies it between segments of one video. Joining one video's segments always goes between every segment, so the choice is not shown there.
 - Not available with *Original quality* (it needs re-encoding).
@@ -157,12 +160,13 @@ The gear button in the export bar opens a dialog. The bar and the dialog edit th
 | Audio | tracks, and mix or separate for several; codec (Auto, AAC, Opus, MP3, Copy); bitrate; channels (Auto, Stereo, Mono); gain in dB; loudness normalisation (loudnorm, −16 LUFS) |
 | Effects | fade in and fade out in seconds (0 is off); cinematic 2.35:1 bars; colour boost; sharpen |
 | Output | container (MP4, MKV, WebM, MOV, limited to what the codecs allow); file name; export folder |
-| Presets | Under 8 / 10 / 20 / 50 / 500 MB, plus your own: save the current settings under a name, apply, delete |
+| Presets | Under 8 / 10 / 20 / 50 / 500 MB and Visually lossless, plus your own: save the current settings under a name, apply, delete |
 
 - **Speed** picks the encoder preset. Balanced: x264 `medium`, x265 `fast`, SVT-AV1 `8`, VP9 `cpu-used 4`, NVENC `p5`, AMF `balanced`, Quick Sync `medium`. Fastest and Smallest move one step either way.
 - **Passes**: 2 for CPU x264, x265 and VP9 with a size or bitrate goal. Other combinations run one pass, and the option is disabled with the reason.
-- Options that don't apply are disabled, and hovering or focusing one shows why (`Original quality keeps the source as is`, `Audio only`, `GIF has no sound`, `Above source (1080p)`, `Source is 30 fps`, `Not when joining`, `MP3 holds one track`). In the dialog the reason is also the row's hint; a disabled item in a list gives it as its second line.
+- Options that don't apply are disabled, and hovering or focusing one shows why (`Not available with Original quality`, `Not available for audio-only formats`, `GIF has no sound`, `Higher than the source (1080p)`, `Higher than the source (60 fps)`, `Not available when joining clips`, `MP3 can only hold one track`, `Your ffmpeg build doesn't support this`). In the dialog the reason is also the row's hint; a disabled item in a list shows it beside its label (cut short, in full on hover).
 - Crop is applied first, then rotate and flip, then the aspect ratio, then frame rate and scale. Audio gain and loudness normalisation apply to the mixed audio.
+- **Undo and redo** (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`, or the buttons by the segment controls) cover segment edits, reel changes and the crop frame, up to 100 steps, kept in memory until you quit. A drag is one step; repeated nudges within about 0.6 s are one. Segment steps belong to their video: undo applies the latest step that is global or of the open video. Text fields keep their own undo.
 - Effects are part of the export settings, so presets keep them. They are disabled with the reason for stream copy, for a style the ffmpeg build cannot make, and (the picture ones) for audio-only formats. While any effect is applied, the gear button shows `FX` and the count; the aspect ratio is a Video setting and is not counted.
 - Settings and your presets are saved in `settings.json`; the selection and audio tracks are per file and are not.
 

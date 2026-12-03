@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Segmented } from "@/components/ui/tabs";
-import { Tooltip, Why } from "@/components/ui/tooltip";
+import { Tooltip } from "@/components/ui/tooltip";
 import type { Transition, TransitionStyle } from "@/lib/api";
 import { NOT_IN_BUILD, styleLabel, TRANSITIONS } from "@/lib/export-prefs";
 import { cn } from "@/lib/utils";
@@ -22,7 +22,7 @@ export function TransitionMenu({
   value: Transition;
   onChange: (t: Transition) => void;
   unavailable: string[];
-  /** Why transitions cannot be used right now (stream copy). */
+  /** Why transitions cannot be used right now (stream copy): the menu is greyed and says so once. */
   blocked: string | null;
   /** Reel only: a single video's join always goes between every segment. */
   showScope: boolean;
@@ -53,10 +53,11 @@ export function TransitionMenu({
           </Button>
         </PopoverTrigger>
       </Tooltip>
-      <PopoverContent className="w-56" aria-label="Transition">
+      <PopoverContent className="w-60" aria-label="Transition">
         <div role="radiogroup" aria-label="Style" className="flex flex-col">
           {TRANSITIONS.map((t) => {
-            const off = !!blocked || (t.value !== "cut" && unavailable.includes(t.value));
+            const missing = !blocked && t.value !== "cut" && unavailable.includes(t.value);
+            const off = !!blocked || missing;
             const picked = value.style === t.value;
             return (
               <button
@@ -65,23 +66,25 @@ export function TransitionMenu({
                 role="radio"
                 aria-checked={picked}
                 disabled={off}
+                title={missing ? NOT_IN_BUILD : undefined}
                 className={cn(
-                  "flex h-7 items-center justify-between gap-2 rounded-sm px-2 text-sm outline-none hover:bg-hover focus-visible:bg-hover disabled:pointer-events-none disabled:opacity-50",
+                  "flex h-7 items-center gap-3 rounded-sm px-2 text-sm whitespace-nowrap outline-none hover:bg-hover focus-visible:bg-hover disabled:opacity-50",
+                  blocked && "pointer-events-none",
                   picked ? "bg-active text-fg" : "text-fg",
                 )}
                 onClick={() => onChange({ ...value, style: t.value as TransitionStyle })}
               >
                 <span>{t.label}</span>
-                {off && <span className="truncate text-2xs text-fg-faint">{blocked ?? NOT_IN_BUILD}</span>}
+                {missing && <span className="ml-auto min-w-0 truncate text-2xs text-fg-faint">{NOT_IN_BUILD}</span>}
               </button>
             );
           })}
         </div>
         {(value.style !== "cut" || showScope) && <div className="-mx-1 my-1 h-px bg-line" />}
         {value.style !== "cut" && (
-          <div className="flex h-7 items-center justify-between gap-2 px-2">
+          <div className={cn("flex h-7 items-center justify-between gap-2 px-2", blocked && "opacity-50")}>
             <span className="text-xs text-fg-muted">Length</span>
-            <Why reason={blocked} className="gap-1">
+            <span className="flex gap-1">
               <Input
                 className="h-6 w-14 px-1 text-right tabular"
                 inputMode="decimal"
@@ -93,7 +96,7 @@ export function TransitionMenu({
                 onKeyDown={(e) => e.key === "Enter" && commit(e.currentTarget.value)}
               />
               <span className="self-center text-xs text-fg-muted">s</span>
-            </Why>
+            </span>
           </div>
         )}
         {showScope && (
@@ -101,6 +104,7 @@ export function TransitionMenu({
             <Segmented
               className="w-full"
               size="sm"
+              disabled={!!blocked}
               value={value.scope}
               onValueChange={(scope) => onChange({ ...value, scope })}
               options={[
@@ -110,6 +114,7 @@ export function TransitionMenu({
             />
           </div>
         )}
+        {blocked && <div className="px-2 pt-1 pb-0.5 text-2xs text-fg-faint">{blocked}</div>}
       </PopoverContent>
     </Popover>
   );

@@ -8,7 +8,8 @@ import { toast } from "sonner";
 import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
 import { DEFAULT_PREFS, frameApplies, migratePrefs } from "@/lib/export-prefs";
-import type { Frame } from "@/lib/frame";
+import { describeFrame, type Frame } from "@/lib/frame";
+import * as H from "@/lib/history";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
 import { SettingsPage } from "@/components/settings-page";
@@ -24,7 +25,7 @@ import {
 import { isInside } from "@/lib/clip-tree";
 import * as R from "@/lib/reel";
 import * as sel from "@/lib/selection";
-import { activeOf, fit, full, type Segments } from "@/lib/segments";
+import { activeOf, describeEdit, fit, full, type Segments } from "@/lib/segments";
 import { cycleTheme } from "@/lib/theme";
 import logo from "../icon.svg";
 import { formatMB, formatTime } from "@/lib/time";
@@ -81,6 +82,10 @@ export default function App() {
   const segMemory = useRef<Record<string, Segments>>({});
   const segsRef = useRef(segs);
   segsRef.current = segs;
+  // Undo history: memory only, shared by every video (see lib/history.ts). `histRev` re-renders the buttons.
+  const hist = useRef(H.empty());
+  const [histRev, setHistRev] = useState(0);
+  const held = useRef<{ before: Segments; scope: string } | null>(null);
   const seekOnOpen = useRef<string | null>(null);
   const player = useRef<PlayerHandle>(null);
   const list = useRef<ClipListHandle>(null);
@@ -101,8 +106,11 @@ export default function App() {
     setInfo(next);
   }, []);
   const prefsTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const setPrefs = useCallback(
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const commitPrefs = useCallback(
     (p: ExportPrefs) => {
+      prefsRef.current = p;
       setPrefsState(p);
       clearTimeout(prefsTimer.current);
       prefsTimer.current = setTimeout(() => {
@@ -110,6 +118,24 @@ export default function App() {
       }, 500);
     },
     [info, saveSettings],
+  );
+
+  const recordHistory = useCallback((e: Omit<H.Edit, "at" | "merge"> & { merge?: boolean }) => {
+    hist.current = H.record(hist.current, { merge: false, ...e, at: performance.now() });
+    setHistRev((n) => n + 1);
+  }, []);
+
+  // The crop frame is the one export setting that can be undone.
+  const setPrefs = useCallback(
+    (p: ExportPrefs) => {
+      const was = prefsRef.current.effects.frame;
+      commitPrefs(p);
+      const now = p.effects.frame;
+      if (was === now) return;
+      const d = describeFrame(was, now);
+      recordHistory({ scope: null, slice: "frame", kind: d.kind, target: null, label: d.label, merge: d.kind !== "reset", before: was, after: now });
+    },
+    [commitPrefs, recordHistory],
   );
 
   const setFrame = useCallback((frame: Frame) => setPrefs({ ...prefs, effects: { ...prefs.effects, frame } }), [prefs, setPrefs]);
@@ -306,6 +332,17 @@ export default function App() {
     setReel(next);
   }, []);
 
+  /** A change to the reel that can be undone. */
+  const editReel = useCallback(
+    (next: R.Reel, label: string) => {
+      const was = reelRef.current;
+      if (next === was) return;
+      recordHistory({ scope: null, slice: "reel", kind: label, target: null, label, before: was, after: next });
+      commitReel(next);
+    },
+    [commitReel, recordHistory],
+  );
+
   /** Add the open video to the reel, or take it out when it is already there. */
   const toggleReel = useCallback(() => {
     const o = mediaRef.current;
@@ -313,9 +350,9 @@ export default function App() {
     const source = durationRef.current;
     const had = R.indexOf(reelRef.current, o.path) >= 0;
     const next = R.toggle(reelRef.current, { input: o.path, name: o.name, source, thumb: frames[R.thumbIndex()] ?? null });
-    commitReel(next);
+    editReel(next, had ? "remove from reel" : "add to reel");
     toast(had ? "Removed from the reel" : `Reel: ${next.list.length} ${next.list.length === 1 ? "video" : "videos"}`, { duration: 1500 });
-  }, [frames, commitReel]);
+  }, [frames, editReel]);
 
   /** Select a reel video and show it with its segments. */
   const selectVideo = useCallback(
@@ -384,6 +421,65 @@ export default function App() {
   // Every reel video's current segments: the open one live, the others as remembered.
   const reelSegments = useMemo(() => (opened && duration > 0 ? { ...segMemory.current, [opened.path]: segs } : { ...segMemory.current }), [opened, duration, segs]);
 
+  // ---------- undo and redo ----------
+
+  /** The open video's path, or null while none is ready. */
+  const openScope = () => (mediaRef.current && durationRef.current > 0 ? mediaRef.current.path : null);
+
+  /** Every change to the open video's segments goes through here. A drag in progress is one step, recorded on release. */
+  const editSegs = useCallback(
+    (next: Segments) => {
+      const was = segsRef.current;
+      segsRef.current = next;
+      setSegs(next);
+      const scope = openScope();
+      const d = describeEdit(was, next);
+      if (!d || !scope || held.current) return;
+      recordHistory({ scope, slice: "segs", kind: d.kind, target: d.target, label: d.label, merge: ["move", "trim", "speed", "volume"].includes(d.kind), before: was, after: next });
+    },
+    [recordHistory],
+  );
+  const hold = useCallback(
+    (on: boolean) => {
+      const scope = openScope();
+      if (on) held.current = scope ? { before: segsRef.current, scope } : null;
+      else if (held.current) {
+        const { before, scope: at } = held.current;
+        held.current = null;
+        const d = describeEdit(before, segsRef.current);
+        if (d && at === openScope()) recordHistory({ scope: at, slice: "segs", kind: d.kind, target: d.target, label: d.label, before, after: segsRef.current });
+      }
+    },
+    [recordHistory],
+  );
+
+  const stepHistory = useCallback((dir: "undo" | "redo") => {
+    const moved = (dir === "undo" ? H.undo : H.redo)(hist.current, openScope());
+    if (!moved) return;
+    hist.current = moved.history;
+    setHistRev((n) => n + 1);
+    const { step } = moved;
+    const value = dir === "undo" ? step.before : step.after;
+    if (step.slice === "segs") {
+      segsRef.current = value as Segments;
+      setSegs(value as Segments);
+    } else if (step.slice === "reel") {
+      // Thumbnails found since then stay.
+      const have = new Map(reelRef.current.list.map((x) => [x.id, x.thumb]));
+      const next = value as R.Reel;
+      commitReel({ ...next, list: next.list.map((x) => (x.thumb ? x : { ...x, thumb: have.get(x.id) ?? null })) });
+    } else {
+      const p = prefsRef.current;
+      commitPrefs({ ...p, effects: { ...p.effects, frame: value as Frame } });
+    }
+    toast(`${dir === "undo" ? "Undo" : "Redo"}: ${step.label}`, { duration: 1500 });
+  }, [commitReel, commitPrefs]);
+  const historyKeys = useRef(stepHistory);
+  historyKeys.current = stepHistory;
+  const scope = opened && duration > 0 ? opened.path : null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `histRev` follows the history ref
+  const [canUndo, canRedo] = useMemo(() => [H.canUndo(hist.current, scope), H.canRedo(hist.current, scope)], [histRev, scope]);
+
   // ---------- keyboard ----------
 
   useEffect(() => {
@@ -409,6 +505,15 @@ export default function App() {
         e.preventDefault();
         exporter.current?.copyResult();
         return;
+      }
+      if (mod && !e.altKey && view === "player" && !isTyping(e.target)) {
+        const k = e.key.toLowerCase();
+        const dir = k === "z" && !e.shiftKey ? "undo" : k === "y" || (k === "z" && e.shiftKey) ? "redo" : null;
+        if (dir) {
+          e.preventDefault();
+          historyKeys.current(dir);
+          return;
+        }
       }
       if (mod && !e.altKey && view === "player" && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !isTyping(e.target)) {
         e.preventDefault();
@@ -447,10 +552,10 @@ export default function App() {
         const r = reelRef.current;
         const keys = reelKeys.current;
         const acts: Record<string, () => void> = {
-          ArrowLeft: () => commitReel(R.shift(r, -1)),
-          ArrowRight: () => commitReel(R.shift(r, 1)),
-          Delete: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
-          Backspace: () => commitReel(e.shiftKey ? R.clear(r) : R.remove(r)),
+          ArrowLeft: () => editReel(R.shift(r, -1), "move video"),
+          ArrowRight: () => editReel(R.shift(r, 1), "move video"),
+          Delete: () => (e.shiftKey ? editReel(R.clear(r), "clear reel") : editReel(R.remove(r), "remove video")),
+          Backspace: () => (e.shiftKey ? editReel(R.clear(r), "clear reel") : editReel(R.remove(r), "remove video")),
           BracketLeft: () => keys.select(R.step(r, -1).selected),
           BracketRight: () => keys.select(R.step(r, 1).selected),
           KeyC: () => exporter.current?.cycleTransition(e.shiftKey ? -1 : 1),
@@ -519,7 +624,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [pickFile, view, commitReel]);
+  }, [pickFile, view, commitReel, editReel]);
 
   // ---------- sidebar ----------
 
@@ -776,7 +881,11 @@ export default function App() {
               frames={frames}
               hasMedia={!!opened}
               onDuration={onDuration}
-              onSegments={setSegs}
+              onSegments={editSegs}
+              onHold={hold}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              onHistory={stepHistory}
               onStatus={setStatus}
               onOpen={() => void pickFile()}
               onRetry={() => lastPath && void openFile(lastPath)}
@@ -803,9 +912,9 @@ export default function App() {
               missing={missing}
               reelSegments={reelSegments}
               onSelectPiece={selectVideo}
-              onRemovePiece={(i) => commitReel(R.remove(reelRef.current, i))}
-              onMovePiece={(from, to) => commitReel(R.move(reelRef.current, from, to))}
-              onClearReel={() => commitReel(R.clear(reelRef.current))}
+              onRemovePiece={(i) => editReel(R.remove(reelRef.current, i), "remove video")}
+              onMovePiece={(from, to) => editReel(R.move(reelRef.current, from, to), "move video")}
+              onClearReel={() => editReel(R.clear(reelRef.current), "clear reel")}
               onToggleFrame={toggleFrame}
             />
           </div>

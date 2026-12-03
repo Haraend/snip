@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExportPrefs, Transition } from "./api.ts";
-import { aspectFrame, BUILTIN_PRESETS, cycleAspect, cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, frameApplies, migratePrefs, outputFrame, parseAspect, resolvedFps, resolvedResolution, sameSettings, settingsOf, tickedCount, trackSummary, withAspect } from "./export-prefs.ts";
+import { aspectFrame, BUILTIN_PRESETS, cycleAspect, cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, frameApplies, isLossless, LOSSLESS, migratePrefs, outputFrame, parseAspect, resolvedFps, resolvedResolution, sameSettings, settingsOf, tickedCount, trackSummary, withAspect } from "./export-prefs.ts";
 import { setSpeed, setVolume, toRanges } from "./segments.ts";
 
 const live = { copy: false, tools: null };
@@ -134,9 +134,17 @@ test("defaults: no aspect, crop fill, mix; settings carry no stale keys", () => 
   assert.equal(sameSettings(DEFAULT_PREFS, withFx({ aspect: "16:9" })), false);
 });
 
-test("size presets are 8, 10, 20, 50, 500 and the default goal stays 10", () => {
-  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.settings.goal), [8, 10, 20, 50, 500].map((mb) => ({ kind: "size", mb })));
-  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.name), ["Under 8 MB", "Under 10 MB", "Under 20 MB", "Under 50 MB", "Under 500 MB"]);
+test("presets are the size goals and Visually lossless; the default goal stays 10", () => {
+  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.settings.goal), [...[8, 10, 20, 50, 500].map((mb) => ({ kind: "size", mb })), { kind: "crf", value: 16 }]);
+  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.name), ["Under 8 MB", "Under 10 MB", "Under 20 MB", "Under 50 MB", "Under 500 MB", "Visually lossless"]);
+  const lossless = BUILTIN_PRESETS[5].settings;
+  assert.deepEqual([lossless.resolution, lossless.fps], ["source", "source"]);
+  assert.equal(isLossless(lossless), true);
+  assert.equal(isLossless({ ...lossless, fps: "30" }), false);
+  assert.equal(isLossless({ ...lossless, width: 640 }), false);
+  assert.equal(isLossless({ ...lossless, goal: { kind: "crf", value: 18 } }), false);
+  assert.equal(isLossless(DEFAULT_SETTINGS), false);
+  assert.deepEqual(LOSSLESS.goal, { kind: "crf", value: 16 });
   assert.deepEqual(DEFAULT_SETTINGS.goal, { kind: "size", mb: 10 });
 });
 

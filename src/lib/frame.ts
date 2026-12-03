@@ -21,6 +21,12 @@ const evenDown = (n: number) => Math.max(2, Math.floor(n / 2 + 1e-6) * 2);
 
 export const isCentred = (f: Frame): boolean => f.x === FRAME_DEFAULT.x && f.y === FRAME_DEFAULT.y && f.zoom === FRAME_DEFAULT.zoom;
 
+/** What a frame change did, for the undo history. */
+export function describeFrame(a: Frame, b: Frame): { kind: string; label: string } {
+  if (isCentred(b)) return { kind: "reset", label: "reset crop frame" };
+  return a.zoom !== b.zoom ? { kind: "zoom", label: "zoom crop frame" } : { kind: "move", label: "move crop frame" };
+}
+
 /** The frame with every field in range; a missing or broken one is centred. */
 export function clampFrame(f: Partial<Frame> | null | undefined): Frame {
   const n = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);

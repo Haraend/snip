@@ -1,4 +1,4 @@
-import type { AudioMode, AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
+import type { AudioMode, AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, Goal, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
 import { clampFrame, cropBox, FRAME_DEFAULT } from "./frame.ts";
 import { speedOf, type Segment, volumeOf } from "./segments.ts";
 import { formatBitrate, formatMB } from "./time.ts";
@@ -204,10 +204,17 @@ export function sameSettings(a: ExportSettings, b: ExportSettings): boolean {
   return JSON.stringify(settingsOf(a)) === JSON.stringify(settingsOf(b));
 }
 
-export const BUILTIN_PRESETS: SavedPreset[] = [8, 10, 20, 50, 500].map((mb) => ({
-  name: `Under ${mb} MB`,
-  settings: { ...DEFAULT_SETTINGS, goal: { kind: "size", mb } },
-}));
+/** Constant quality at CRF 16, resolution and frame rate left as the source has them. */
+export const LOSSLESS: Pick<ExportSettings, "resolution" | "fps"> & { goal: Goal } = { goal: { kind: "crf", value: 16 }, resolution: "source", fps: "source" };
+
+/** Whether the settings are the Visually lossless choice. */
+export const isLossless = (s: Pick<ExportSettings, "goal" | "resolution" | "fps" | "width" | "height">): boolean =>
+  s.goal.kind === "crf" && s.goal.value === 16 && s.resolution === LOSSLESS.resolution && s.fps === LOSSLESS.fps && s.width == null && s.height == null;
+
+export const BUILTIN_PRESETS: SavedPreset[] = [
+  ...[8, 10, 20, 50, 500].map((mb) => ({ name: `Under ${mb} MB`, settings: { ...DEFAULT_SETTINGS, goal: { kind: "size", mb } } as ExportSettings })),
+  { name: "Visually lossless", settings: { ...DEFAULT_SETTINGS, ...LOSSLESS } },
+];
 
 export const FORMATS: { value: Format; label: string; codec: "h264" | "h265" | "av1" | "vp9" | null }[] = [
   { value: "mp4-h264", label: "MP4 · H.264", codec: "h264" },
@@ -219,7 +226,7 @@ export const FORMATS: { value: Format; label: string; codec: "h264" | "h265" | "
   { value: "m4a", label: "M4A", codec: null },
 ];
 
-export const NOT_IN_BUILD = "Not in this ffmpeg build";
+export const NOT_IN_BUILD = "Your ffmpeg build doesn't support this";
 
 /** Containers a format can go in, the format's own first. Mirrors `containers_for` in plan.rs. */
 export function containersFor(f: Format): Container[] {

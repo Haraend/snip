@@ -83,7 +83,7 @@ export function AudioTracksMenu({
                 <DropdownMenuRadioItem value="mix" onSelect={(e) => e.preventDefault()}>
                   {MODE_LABEL.mix}
                 </DropdownMenuRadioItem>
-                <DropdownMenuRadioItem value="separate" disabled={!!noSeparate} description={noSeparate} onSelect={(e) => e.preventDefault()}>
+                <DropdownMenuRadioItem value="separate" disabled={!!noSeparate} reason={noSeparate} onSelect={(e) => e.preventDefault()}>
                   {MODE_LABEL.separate}
                 </DropdownMenuRadioItem>
               </DropdownMenuRadioGroup>

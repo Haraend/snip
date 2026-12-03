@@ -20,7 +20,7 @@ import {
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { FRAME_DEFAULT, type Frame, nudgeFrame, zoomFrame } from "@/lib/frame";
-import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, resolvedFps, resolvedResolution, summaryText, tickedCount, withAspect } from "@/lib/export-prefs";
+import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, isLossless, LOSSLESS, resolvedFps, resolvedResolution, summaryText, tickedCount, withAspect } from "@/lib/export-prefs";
 import { COPY_WHY, exportWhy, frameWhy, NO_ASPECT, formatItemWhy, formatWhy, fpsItemWhy, mixedAnyway, NO_VIDEO, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy } from "@/lib/reasons";
 import { explainPiece, flatten, length as pieceLength, type Reel, toPieces, total as reelTotal } from "@/lib/reel";
 import { activeOf, batchEstimate, combinePreviews, isAltered, type Segments, toRanges } from "@/lib/segments";
@@ -79,7 +79,8 @@ const FRAME_RATES = ["60", "30", "24", "15"];
 const FRAME_STEP = 0.02;
 const ZOOM_STEP = 0.25;
 
-function goalValue(g: Goal, presets: SizePreset[]): string {
+function goalValue({ goal: g, ...s }: ExportPrefs, presets: SizePreset[]): string {
+  if (isLossless({ goal: g, ...s })) return "lossless";
   if (g.kind === "size") return presets.some((p) => p.mb === g.mb) ? `size:${g.mb}` : "custom";
   if (g.kind === "quality") return `quality:${g.level}`;
   return g.kind;
@@ -401,7 +402,7 @@ export function ExportBar({
         else onToggleFrame();
       },
       toggleAudioMode: () => {
-        const why = tracksWhy(tracks.length, prefs.format === "gif") ?? (tickedCount(tracks.length, ticked) < 2 ? "Needs two or more tracks" : separateWhy(prefs.format));
+        const why = tracksWhy(tracks.length, prefs.format === "gif") ?? (tickedCount(tracks.length, ticked) < 2 ? "Needs at least two tracks" : separateWhy(prefs.format));
         if (why) toast(why);
         else onPrefs({ ...prefs, audioMode: prefs.audioMode === "mix" ? "separate" : "mix" });
       },
@@ -429,9 +430,10 @@ export function ExportBar({
       const mb = Number.parseFloat(customMb);
       onPrefs({ ...prefs, goal: { kind: "size", mb: mb > 0 ? mb : 25 } });
     } else if (v.startsWith("size:")) onPrefs({ ...prefs, goal: { kind: "size", mb: Number(v.slice(5)) } });
+    else if (v === "lossless") onPrefs({ ...prefs, ...LOSSLESS, width: null, height: null });
     else if (v.startsWith("quality:")) onPrefs({ ...prefs, goal: { kind: "quality", level: v.slice(8) as "high" } });
   };
-  const goal = goalValue(prefs.goal, presets);
+  const goal = goalValue(prefs, presets);
   const gif = prefs.format === "gif";
   const audioOnly = isAudioFormat(prefs.format);
   const video = probe?.video;
@@ -550,7 +552,7 @@ export function ExportBar({
         )}
         <Select value={goal} onValueChange={setGoal}>
           <SelectTrigger compact className="w-auto min-w-28.5" icon={Target} aria-label="Goal">
-            {prefs.goal.kind === "crf" ? (
+            {prefs.goal.kind === "crf" && goal !== "lossless" ? (
               <span className="truncate">CRF {prefs.goal.value}</span>
             ) : prefs.goal.kind === "bitrate" ? (
               <span className="truncate">{prefs.goal.kbps} kbps</span>
@@ -569,6 +571,7 @@ export function ExportBar({
             <SelectItem value="quality:high">High quality</SelectItem>
             <SelectItem value="quality:medium">Medium quality</SelectItem>
             <SelectItem value="quality:low">Low quality</SelectItem>
+            <SelectItem value="lossless">Visually lossless</SelectItem>
             <SelectSeparator />
             <SelectItem value="copy">Original quality</SelectItem>
           </SelectContent>
@@ -598,7 +601,7 @@ export function ExportBar({
               {FORMATS.map((f) => {
                 const why = formatItemWhy(f.value, unavailable.get(f.value), joined);
                 return (
-                  <SelectItem key={f.value} value={f.value} disabled={!!why} description={why}>
+                  <SelectItem key={f.value} value={f.value} disabled={!!why} reason={why}>
                     {f.label}
                   </SelectItem>
                 );
@@ -625,7 +628,7 @@ export function ExportBar({
               {RESOLUTIONS.map((r) => {
                 const why = resolutionItemWhy(r, srcShort);
                 return (
-                  <SelectItem key={r} value={r} disabled={!!why} description={why}>
+                  <SelectItem key={r} value={r} disabled={!!why} reason={why}>
                     {r}p
                   </SelectItem>
                 );
@@ -660,7 +663,7 @@ export function ExportBar({
               {FRAME_RATES.map((f) => {
                 const why = fpsItemWhy(f, srcFps);
                 return (
-                  <SelectItem key={f} value={f} disabled={!!why} description={why}>
+                  <SelectItem key={f} value={f} disabled={!!why} reason={why}>
                     {f} fps
                   </SelectItem>
                 );

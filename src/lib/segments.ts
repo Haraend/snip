@@ -206,6 +206,20 @@ export function fit(s: Segments, duration: number, was: number): Segments {
   return { list: kept, active: active < 0 ? 0 : active };
 }
 
+/** What an edit did, for the undo history: its kind, a name for the toast, and the segment it touched. Null when only the active segment changed. */
+export function describeEdit(a: Segments, b: Segments): { kind: string; label: string; target: number } | null {
+  if (b.list.length !== a.list.length) return b.list.length > a.list.length ? { kind: "add", label: "add segment", target: b.active } : { kind: "remove", label: "remove segment", target: a.active };
+  const at = b.list.flatMap((x, i) => (x.start !== a.list[i].start || x.end !== a.list[i].end || speedOf(x) !== speedOf(a.list[i]) || volumeOf(x) !== volumeOf(a.list[i]) ? [i] : []));
+  if (at.length === 0) return null;
+  if (at.length > 1) return { kind: "edit", label: "edit segments", target: at[0] };
+  const [i] = at;
+  const [x, y] = [a.list[i], b.list[i]];
+  if (speedOf(x) !== speedOf(y)) return { kind: "speed", label: "segment speed", target: i };
+  if (volumeOf(x) !== volumeOf(y)) return { kind: "volume", label: "segment volume", target: i };
+  const moved = x.start !== y.start && x.end !== y.end && Math.abs(x.end - x.start - (y.end - y.start)) < 1e-9;
+  return moved ? { kind: "move", label: "move segment", target: i } : { kind: "trim", label: "trim segment", target: i };
+}
+
 // ---------- export previews ----------
 
 /** One preview for a job of several files: the largest file's summary, every file's command, the first error. */

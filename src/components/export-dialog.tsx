@@ -17,7 +17,7 @@ import { api, type AudioCodec, type AudioMode, type Channels, type Container, ty
 import {
   ASPECTS, BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, outputFrame, sameSettings, settingsOf, summaryText, tickedCount, trackLabel, withAspect,
 } from "@/lib/export-prefs";
-import { audioReasons, COPY_WHY, frameWhy, NO_ASPECT, formatItemWhy, fpsItemWhy, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy, videoCodecWhy } from "@/lib/reasons";
+import { AUDIO_ONLY, audioReasons, COPY_WHY, WHEN_JOINING, frameWhy, NO_ASPECT, formatItemWhy, fpsItemWhy, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy, videoCodecWhy } from "@/lib/reasons";
 
 const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel Quick Sync", videotoolbox: "VideoToolbox" };
 const SOFTWARE: Record<string, string> = { "mp4-h264": "libx264", "mp4-h265": "libx265", "mp4-av1": "libsvtav1", "webm-vp9": "libvpx-vp9" };
@@ -128,7 +128,7 @@ export function ExportDialog({
   const noFx = tools?.unavailableEffects ?? [];
   // Why an effect cannot be set: stream copy, a picture effect on audio, or this ffmpeg build.
   const fxWhy = (key: keyof Effects, picture: boolean): string | undefined =>
-    copy ? COPY_WHY : noFx.includes(key) ? NOT_IN_BUILD : picture && isAudioFormat(prefs.format) ? "Audio only" : undefined;
+    copy ? COPY_WHY : noFx.includes(key) ? NOT_IN_BUILD : picture && isAudioFormat(prefs.format) ? AUDIO_ONLY : undefined;
   const fx = (patch: Partial<Effects>) => set({ effects: { ...prefs.effects, ...patch } });
   const [presetName, setPresetName] = useState("");
   const set = (patch: Partial<ExportPrefs>) => onPrefs({ ...prefs, ...patch });
@@ -245,7 +245,7 @@ export function ExportDialog({
                     {FORMATS.map((f) => {
                       const why = formatItemWhy(f.value, unavailable.get(f.value), joined);
                       return (
-                        <SelectItem key={f.value} value={f.value} disabled={!!why} description={why}>
+                        <SelectItem key={f.value} value={f.value} disabled={!!why} reason={why}>
                           {f.label}
                         </SelectItem>
                       );
@@ -271,13 +271,13 @@ export function ExportDialog({
                 </Select>
                 </Why>
               </Row>
-              <Row label="Rate control" hint={audioFormat ? "Quality: audio only" : undefined}>
+              <Row label="Rate control" hint={audioFormat ? AUDIO_ONLY : undefined}>
                 <Segmented
                   value={mode}
                   onValueChange={setMode}
                   options={[
                     { value: "size", label: "Target size" },
-                    { value: "quality", label: "Quality", disabled: audioFormat, why: "Audio only" },
+                    { value: "quality", label: "Quality", disabled: audioFormat, why: AUDIO_ONLY },
                     { value: "bitrate", label: "Bitrate" },
                     { value: "copy", label: "Stream copy" },
                   ]}
@@ -359,7 +359,7 @@ export function ExportDialog({
                     {RESOLUTIONS.map((r) => {
                       const why = resolutionItemWhy(r, srcShort);
                       return (
-                        <SelectItem key={r} value={r} disabled={!!why} description={why}>
+                        <SelectItem key={r} value={r} disabled={!!why} reason={why}>
                           {r}p
                         </SelectItem>
                       );
@@ -372,10 +372,10 @@ export function ExportDialog({
                     <NumberInput aria-label="Width" placeholder="Width" disabled={noPicture} value={prefs.width} onChange={setWidth} onBlur={() => prefs.width && set({ width: even(prefs.width) })} />
                   </Why>
                   <span className="text-xs text-fg-faint">×</span>
-                  <Why reason={noPictureWhy ?? (gif ? "GIF sizes by width" : null)} className="w-20 shrink-0">
+                  <Why reason={noPictureWhy ?? (gif ? "GIF is sized by its width" : null)} className="w-20 shrink-0">
                     <NumberInput aria-label="Height" placeholder="Height" disabled={noPicture || gif} value={prefs.height} onChange={setHeight} onBlur={() => prefs.height && set({ height: even(prefs.height) })} />
                   </Why>
-                  <Why reason={noPictureWhy ?? (gif ? "GIF sizes by width" : null)}>
+                  <Why reason={noPictureWhy ?? (gif ? "GIF is sized by its width" : null)}>
                     <Button variant="ghost" size="icon" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} disabled={noPicture || gif} onClick={() => setLocked(!locked)}>
                       {locked ? <Link2 /> : <Unlink2 />}
                     </Button>
@@ -397,7 +397,7 @@ export function ExportDialog({
                     {FRAME_RATES.map((f) => {
                       const why = fpsItemWhy(f, srcFps);
                       return (
-                        <SelectItem key={f} value={f} disabled={!!why} description={why}>
+                        <SelectItem key={f} value={f} disabled={!!why} reason={why}>
                           {f} fps
                         </SelectItem>
                       );
@@ -508,11 +508,11 @@ export function ExportDialog({
                   <SelectContent>
                     <SelectItem value="auto">Auto</SelectItem>
                     {(["aac", "opus", "mp3"] as const).map((c) => (
-                      <SelectItem key={c} value={c} disabled={!!container && !containerTakes(container, c)} description={container && !containerTakes(container, c) ? `Not in ${CONTAINER_LABEL[container]}` : undefined}>
+                      <SelectItem key={c} value={c} disabled={!!container && !containerTakes(container, c)} reason={container && !containerTakes(container, c) ? `Not supported in ${CONTAINER_LABEL[container]}` : undefined}>
                         {{ aac: "AAC", opus: "Opus", mp3: "MP3" }[c]}
                       </SelectItem>
                     ))}
-                    <SelectItem value="copy" disabled={filtered || joined} description={joined ? "Not when joining" : filtered ? "One track, no processing" : undefined}>
+                    <SelectItem value="copy" disabled={filtered || joined} reason={joined ? WHEN_JOINING : filtered ? "Not available with filters or several tracks" : undefined}>
                       Copy
                     </SelectItem>
                   </SelectContent>
@@ -601,8 +601,8 @@ export function ExportDialog({
             </TabsContent>
 
             <TabsContent value="output" className="flex flex-col divide-y divide-line outline-none">
-              <Row label="Container" hint={copy ? COPY_WHY : audioFormat || gif ? "Set by the codec" : undefined}>
-                <Why reason={copy ? COPY_WHY : containers.length === 0 ? "Set by the codec" : null}>
+              <Row label="Container" hint={copy ? COPY_WHY : audioFormat || gif ? "Fixed by the format" : undefined}>
+                <Why reason={copy ? COPY_WHY : containers.length === 0 ? "Fixed by the format" : null}>
                 <Select
                   value={container ?? "none"}
                   onValueChange={(v) => set({ container: v === defaultContainer ? null : (v as Container) })}
@@ -615,7 +615,7 @@ export function ExportDialog({
                     {containers.map((c) => {
                       const bad = (prefs.audioCodec === "aac" || prefs.audioCodec === "mp3") && !containerTakes(c, prefs.audioCodec) ? prefs.audioCodec.toUpperCase() : prefs.audioCodec === "opus" && !containerTakes(c, "opus") ? "Opus" : null;
                       return (
-                        <SelectItem key={c} value={c} disabled={!!bad} description={bad ? `Not with ${bad} audio` : undefined}>
+                        <SelectItem key={c} value={c} disabled={!!bad} reason={bad ? `Doesn't support ${bad} audio` : undefined}>
                           {CONTAINER_LABEL[c]}
                         </SelectItem>
                       );

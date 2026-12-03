@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cropBox, displaySize, FRAME_DEFAULT, frameGeometry, moveFrame, nudgeFrame, orient, pictureRect, resizeFrame, zoomedBox, zoomFrame } from "./frame.ts";
+import { cropBox, describeFrame, displaySize, FRAME_DEFAULT, frameGeometry, moveFrame, nudgeFrame, orient, pictureRect, resizeFrame, zoomedBox, zoomFrame } from "./frame.ts";
 
 const none = { crop: null, rotate: 0, flipH: false, flipV: false };
 const hd = { w: 1920, h: 1080 };
@@ -139,4 +139,10 @@ test("keys: nudge and zoom stay in range", () => {
 test("keys: sizes follow the probe's rotation", () => {
   assert.deepEqual(displaySize({ width: 1920, height: 1080, rotation: 90 }), { w: 1080, h: 1920 });
   assert.deepEqual(displaySize({ width: 1920, height: 1080, rotation: 0 }), hd);
+});
+
+test("describeFrame names a move, a zoom and a reset", () => {
+  assert.equal(describeFrame(f(0.5, 0.5), f(0.6, 0.5)).kind, "move");
+  assert.equal(describeFrame(f(0.5, 0.5), f(0.5, 0.5, 2)).kind, "zoom");
+  assert.equal(describeFrame(f(0.2, 0.5, 2), FRAME_DEFAULT).kind, "reset");
 });
