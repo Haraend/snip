@@ -26,6 +26,8 @@ pub struct Tools {
     pub source: Source,
     pub version: String,
     pub encoders: BTreeSet<String>,
+    pub filters: BTreeSet<String>,
+    pub xfade: BTreeSet<String>,
 }
 
 impl Tools {
@@ -85,6 +87,32 @@ pub fn parse_version(out: &str) -> Option<String> {
     Some(v.trim_start_matches('n').to_string())
 }
 
+/// Names from `ffmpeg -hide_banner -filters` (flags, name, io, description).
+pub fn parse_filters(out: &str) -> BTreeSet<String> {
+    out.lines()
+        .skip_while(|l| !l.trim_start().starts_with("---"))
+        .skip(1)
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            (it.next()?.len() == 3).then_some(())?;
+            it.next().map(str::to_string)
+        })
+        .collect()
+}
+
+/// Transition names from `ffmpeg -h filter=xfade` (the enum values: a name, then a number).
+pub fn parse_xfade(out: &str) -> BTreeSet<String> {
+    out.lines()
+        .filter(|l| l.starts_with("     "))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let name = it.next()?;
+            it.next()?.parse::<i32>().ok()?;
+            Some(name.to_string())
+        })
+        .collect()
+}
+
 /// Names from `ffmpeg -hide_banner -encoders` (the lines after the `------` separator).
 pub fn parse_encoders(out: &str) -> BTreeSet<String> {
     out.lines()
@@ -124,7 +152,10 @@ pub async fn detect(custom: Option<&Path>, managed: &Path) -> Result<Tools, Stri
     // ffprobe must run too, or nothing works.
     output_of(&ffprobe, &["-hide_banner", "-version"]).await?;
     let encoders = parse_encoders(&output_of(&ffmpeg, &["-hide_banner", "-encoders"]).await?);
-    Ok(Tools { ffmpeg, ffprobe, source, version, encoders })
+    // Optional: without them every filter is assumed to exist.
+    let filters = output_of(&ffmpeg, &["-hide_banner", "-filters"]).await.map(|o| parse_filters(&o)).unwrap_or_default();
+    let xfade = output_of(&ffmpeg, &["-hide_banner", "-h", "filter=xfade"]).await.map(|o| parse_xfade(&o)).unwrap_or_default();
+    Ok(Tools { ffmpeg, ffprobe, source, version, encoders, filters, xfade })
 }
 
 /// Hardware encoders listed by this build whose tiny test encode succeeds. Listed is not enough:
@@ -157,6 +188,14 @@ mod tests {
         assert_eq!(parse_version("ffmpeg version 7.1.1 Copyright (c) 2000-2025").as_deref(), Some("7.1.1"));
         assert_eq!(parse_version("ffmpeg version n6.0-12-gabc Copyright").as_deref(), Some("6.0-12-gabc"));
         assert_eq!(parse_version("garbage"), None);
+    }
+
+    #[test]
+    fn filters_and_xfade_lists() {
+        let f = "Filters:\n  T.. = Timeline support\n ------\n T.C xfade             VV->V      Cross fade\n ... concat            N->N       Concat\n";
+        assert_eq!(parse_filters(f).into_iter().collect::<Vec<_>>(), ["concat", "xfade"]);
+        let x = "  transition   <int>  ..FV....... set cross fade transition (from -1 to 57) (default fade)\n     custom          -1           ..FV.......\n     fade            0            ..FV.......\n  duration <duration> ..FV\n";
+        assert_eq!(parse_xfade(x).into_iter().collect::<Vec<_>>(), ["custom", "fade"]);
     }
 
     #[test]

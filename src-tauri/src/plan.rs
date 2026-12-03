@@ -164,8 +164,112 @@ pub struct Crop {
     pub bottom: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+/// How two joined pieces meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TransitionStyle {
+    Cut,
+    #[default]
+    Crossfade,
+    Black,
+    Flash,
+    Whip,
+    Zoom,
+    Glitch,
+}
+
+pub const ALL_TRANSITIONS: [TransitionStyle; 7] = [
+    TransitionStyle::Cut,
+    TransitionStyle::Crossfade,
+    TransitionStyle::Black,
+    TransitionStyle::Flash,
+    TransitionStyle::Whip,
+    TransitionStyle::Zoom,
+    TransitionStyle::Glitch,
+];
+
+impl TransitionStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            TransitionStyle::Cut => "cut",
+            TransitionStyle::Crossfade => "crossfade",
+            TransitionStyle::Black => "black",
+            TransitionStyle::Flash => "flash",
+            TransitionStyle::Whip => "whip",
+            TransitionStyle::Zoom => "zoom",
+            TransitionStyle::Glitch => "glitch",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TransitionStyle::Cut => "Cut",
+            TransitionStyle::Crossfade => "Crossfade",
+            TransitionStyle::Black => "Dip to black",
+            TransitionStyle::Flash => "Flash",
+            TransitionStyle::Whip => "Whip",
+            TransitionStyle::Zoom => "Zoom",
+            TransitionStyle::Glitch => "Glitch",
+        }
+    }
+
+    /// The two pieces overlap by the transition's length (the others hard-cut).
+    fn overlaps(self) -> bool {
+        !matches!(self, TransitionStyle::Cut | TransitionStyle::Glitch)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    /// Only where the next piece comes from another file.
+    #[default]
+    Videos,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub style: TransitionStyle,
+    pub seconds: f64,
+    #[serde(default)]
+    pub scope: Scope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Vertical {
+    #[default]
+    Off,
+    Crop,
+    Blur,
+}
+
+/// Finishing touches on the final picture and sound.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct Effects {
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub bars: bool,
+    pub pop: bool,
+    pub sharpen: bool,
+    pub vertical: Vertical,
+}
+
+impl Effects {
+    pub fn any(&self) -> bool {
+        *self != Effects::default()
+    }
+}
+
+fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(remote = "Self", rename_all = "camelCase", default)]
 pub struct ExportOptions {
     /// Selection in seconds, relative to the start of the file (what input `-ss` means).
     pub start: f64,
@@ -198,8 +302,15 @@ pub struct ExportOptions {
     pub normalize: bool,
     /// Overrides the format's container.
     pub container: Option<Container>,
-    /// Joins only: seconds of crossfade between consecutive pieces; 0 is a hard cut.
-    pub crossfade: f64,
+    /// Joins only: how consecutive pieces meet.
+    pub transition: Option<Transition>,
+    /// Playback speed of a single export (0.25-4); `None` is 1. Read from `speed` when that is a
+    /// number (as a string, `speed` is the encoder preset).
+    pub playback_speed: Option<f64>,
+    /// Gain of the mixed audio (0-2); `None` is 1.
+    pub volume: Option<f64>,
+    #[serde(deserialize_with = "nullable")]
+    pub effects: Effects,
     /// Internal: GIF size-goal retries step the size down.
     #[serde(skip)]
     pub gif_step: u32,
@@ -231,9 +342,32 @@ impl Default for ExportOptions {
             gain_db: 0.0,
             normalize: false,
             container: None,
-            crossfade: 0.0,
+            transition: None,
+            playback_speed: None,
+            volume: None,
+            effects: Effects::default(),
             gif_step: 0,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExportOptions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut v = serde_json::Value::deserialize(d)?;
+        if let Some(m) = v.as_object_mut() {
+            if m.get("speed").is_some_and(|x| x.is_number() || x.is_null()) {
+                if let Some(n) = m.remove("speed").filter(|x| x.is_number()) {
+                    m.entry("playbackSpeed").or_insert(n);
+                }
+            }
+        }
+        ExportOptions::deserialize(v).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for ExportOptions {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ExportOptions::serialize(self, s)
     }
 }
 
@@ -246,9 +380,16 @@ pub struct Piece {
     /// Seconds from the start of `input`, as for `ExportOptions::start`.
     pub start: f64,
     pub end: f64,
+    /// Playback speed of this piece (0.25-4); absent is 1.
+    #[serde(default)]
+    pub speed: Option<f64>,
+    /// Gain of this piece's audio (0-2); absent is 1.
+    #[serde(default)]
+    pub volume: Option<f64>,
 }
 
 impl Piece {
+    /// Length in the source.
     pub fn length(&self) -> f64 {
         self.end - self.start
     }
@@ -260,12 +401,63 @@ pub struct Caps {
     pub encoders: BTreeSet<String>,
     /// Hardware encoders whose test encode succeeded.
     pub hw: Vec<String>,
+    /// Filters of this build; empty means not checked (everything is assumed to exist).
+    pub filters: BTreeSet<String>,
+    /// Transitions of the `xfade` filter.
+    pub xfade: BTreeSet<String>,
 }
 
 impl Caps {
     pub fn has(&self, e: &str) -> bool {
         self.encoders.contains(e)
     }
+
+    fn filter(&self, f: &str) -> bool {
+        self.filters.is_empty() || self.filters.contains(f)
+    }
+
+    fn xfade_has(&self, t: &str) -> bool {
+        self.filters.is_empty() || self.xfade.contains(t)
+    }
+}
+
+fn transition_ok(style: TransitionStyle, caps: &Caps) -> bool {
+    let all = |f: &[&str]| f.iter().all(|x| caps.filter(x));
+    match style {
+        TransitionStyle::Cut => true,
+        TransitionStyle::Crossfade => all(&["xfade", "acrossfade"]) && caps.xfade_has("fade"),
+        TransitionStyle::Black | TransitionStyle::Flash => all(&["xfade", "acrossfade"]) && caps.xfade_has("custom"),
+        TransitionStyle::Whip | TransitionStyle::Zoom => all(&["xfade", "acrossfade", "gblur"]) && caps.xfade_has("custom"),
+        TransitionStyle::Glitch => all(&["rgbashift", "noise", "concat"]),
+    }
+}
+
+/// The `Effects` field names this build cannot do.
+fn effects_ok(name: &str, caps: &Caps) -> bool {
+    let all = |f: &[&str]| f.iter().all(|x| caps.filter(x));
+    match name {
+        "fadeIn" | "fadeOut" => all(&["fade", "afade"]),
+        "bars" => all(&["drawbox"]),
+        "pop" => all(&["eq"]),
+        "sharpen" => all(&["unsharp"]),
+        _ => all(&["crop", "scale", "split", "gblur", "overlay"]),
+    }
+}
+
+pub fn unavailable_transitions(caps: &Caps) -> Vec<String> {
+    ALL_TRANSITIONS.iter().filter(|s| !transition_ok(**s, caps)).map(|s| s.name().to_string()).collect()
+}
+
+pub fn unavailable_effects(caps: &Caps) -> Vec<String> {
+    ["fadeIn", "fadeOut", "bars", "pop", "sharpen", "vertical"].into_iter().filter(|n| !effects_ok(n, caps)).map(String::from).collect()
+}
+
+/// The first effect that is on but missing from this build.
+fn missing_effect(e: &Effects, caps: &Caps) -> Option<&'static str> {
+    [(e.fade_in > 0.0, "fadeIn"), (e.fade_out > 0.0, "fadeOut"), (e.bars, "bars"), (e.pop, "pop"), (e.sharpen, "sharpen"), (e.vertical != Vertical::Off, "vertical")]
+        .into_iter()
+        .find(|(on, n)| *on && !effects_ok(n, caps))
+        .map(|(_, n)| n)
 }
 
 // ---------- codecs and encoders ----------
@@ -796,9 +988,69 @@ struct AudioMap {
     tracks: Vec<usize>,
 }
 
-/// Gain and loudness normalisation, applied to the mixed audio.
-fn audio_filters(o: &ExportOptions) -> Vec<String> {
-    let mut af: Vec<String> = Vec::new();
+/// A number for a filter option: up to four decimals, no trailing zeros.
+fn num(x: f64) -> String {
+    let t = format!("{x:.4}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn is_one(x: f64) -> bool {
+    (x - 1.0).abs() < 1e-6
+}
+
+fn speed_of(v: Option<f64>) -> Result<f64, String> {
+    match v {
+        None => Ok(1.0),
+        Some(x) if x.is_finite() && (0.25..=4.0).contains(&x) => Ok(x),
+        _ => Err("Speed must be between 0.25 and 4".into()),
+    }
+}
+
+fn volume_of(v: Option<f64>) -> Result<f64, String> {
+    match v {
+        None => Ok(1.0),
+        Some(x) if x.is_finite() && (0.0..=2.0).contains(&x) => Ok(x),
+        _ => Err("Volume must be between 0 and 2".into()),
+    }
+}
+
+/// `atempo` steps for `speed` (one filter covers 0.5-2).
+fn atempo(speed: f64) -> Vec<String> {
+    if is_one(speed) {
+        vec![]
+    } else if speed < 0.5 {
+        vec!["atempo=0.5".into(), format!("atempo={}", num(speed / 0.5))]
+    } else if speed > 2.0 {
+        vec!["atempo=2".into(), format!("atempo={}", num(speed / 2.0))]
+    } else {
+        vec![format!("atempo={}", num(speed))]
+    }
+}
+
+/// Speed and gain of one piece or selection.
+fn piece_audio(speed: f64, volume: f64) -> Vec<String> {
+    let mut af = atempo(speed);
+    if !is_one(volume) {
+        af.push(format!("volume={}", num(volume)));
+    }
+    af
+}
+
+/// Fade lengths clamped to the output: (in, out).
+fn fades(o: &ExportOptions, length: f64) -> (f64, f64) {
+    let clean = |x: f64| if x.is_finite() { x.clamp(0.0, length) } else { 0.0 };
+    let (a, b) = (clean(o.effects.fade_in), clean(o.effects.fade_out));
+    if a + b > length && a + b > 0.0 {
+        (a * length / (a + b), b * length / (a + b))
+    } else {
+        (a, b)
+    }
+}
+
+/// Gain, loudness normalisation and fades, applied to the mixed audio (`speed` and `volume` come
+/// first: the selection's own).
+fn audio_filters(o: &ExportOptions, speed: f64, volume: f64, length: f64) -> Vec<String> {
+    let mut af = piece_audio(speed, volume);
     if o.gain_db.is_finite() && o.gain_db.abs() >= 0.005 {
         af.push(format!("volume={}dB", fmt_mb(o.gain_db)));
     }
@@ -806,16 +1058,22 @@ fn audio_filters(o: &ExportOptions) -> Vec<String> {
         af.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
         af.push("aresample=48000".into());
     }
+    let (fi, fo) = fades(o, length);
+    if fi > 0.0 {
+        af.push(format!("afade=t=in:st=0:d={}", num(fi)));
+    }
+    if fo > 0.0 {
+        af.push(format!("afade=t=out:st={}:d={}", num(length - fo), num(fo)));
+    }
     af
 }
 
-fn audio_mapping(p: &Probe, o: &ExportOptions) -> Result<Option<AudioMap>, String> {
+fn audio_mapping(p: &Probe, o: &ExportOptions, af: Vec<String>) -> Result<Option<AudioMap>, String> {
     let tracks = selected_tracks(p, o)?;
     if tracks.is_empty() {
         return Ok(None);
     }
     let channels = tracks.iter().map(|i| p.audio[*i].channels).max().unwrap_or(2);
-    let af = audio_filters(o);
     let (map, graph) = match tracks.len() {
         1 if af.is_empty() => (format!("0:a:{}", tracks[0]), None),
         1 => ("[a]".into(), Some(format!("[0:a:{}]{}[a]", tracks[0], af.join(",")))),
@@ -997,38 +1255,169 @@ fn join_audio_map(j: &Join, o: &ExportOptions) -> Option<AudioMap> {
     Some(AudioMap { map: "[a]".into(), graph: Some(String::new()), channels, tracks: vec![] })
 }
 
-/// Per-piece picture chains (`pre` first, then the common frame rate and size with letterboxing)
-/// and the join of them into `[v]`: a concat, or with `fade` > 0 a chain of crossfades.
-fn join_video_graph(pieces: &[Piece], pre: &[String], fps: f64, (w, h): (u32, u32), fade: f64) -> String {
+/// How one boundary between two joined pieces is made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Hard,
+    /// The pieces overlap by this many seconds.
+    Overlap(TransitionStyle, f64),
+    /// A hard cut with a glitch window of this many seconds around it.
+    Glitch(f64),
+}
+
+impl Kind {
+    fn overlap(self) -> f64 {
+        match self {
+            Kind::Overlap(_, d) => d,
+            _ => 0.0,
+        }
+    }
+}
+
+/// The boundary kinds of a join (one per gap): the transition applies where its scope says.
+fn boundary_kinds(pieces: &[Piece], t: Option<Transition>) -> Vec<Kind> {
+    (1..pieces.len())
+        .map(|i| match t {
+            Some(t) if t.seconds.is_finite() && t.seconds > 0.0 && t.style != TransitionStyle::Cut => {
+                if t.scope == Scope::Videos && pieces[i - 1].input == pieces[i].input {
+                    Kind::Hard
+                } else if t.style.overlaps() {
+                    Kind::Overlap(t.style, t.seconds)
+                } else {
+                    Kind::Glitch(t.seconds)
+                }
+            }
+            _ => Kind::Hard,
+        })
+        .collect()
+}
+
+/// The pixel of plane `PLANE` of input `f` ("a" or "b") at (x, y), for an `xfade` expression.
+fn plane_at(f: &str, x: &str, y: &str) -> String {
+    format!("if(eq(PLANE,0),{f}0({x},{y}),if(eq(PLANE,1),{f}1({x},{y}),{f}2({x},{y})))")
+}
+
+/// Whip pan: both pictures slide left, eased, so the swipe is fast in the middle.
+fn whip_expr() -> String {
+    let q = "(1-P)";
+    let off = format!("(({q}*{q}*(3-2*{q}))*W)");
+    format!("if(lt(X+{off},W),{},{})", plane_at("a", &format!("X+{off}"), "Y"), plane_at("b", &format!("X+{off}-W"), "Y"))
+}
+
+/// Punch-in: the outgoing picture zooms in, the next one starts zoomed and settles; the cut is
+/// hidden at the deepest zoom.
+fn zoom_expr() -> String {
+    let z = "(1+1.2*(1-abs(1-2*P))*(1-abs(1-2*P)))";
+    let (cx, cy) = (format!("(W/2+(X-W/2)/{z})"), format!("(H/2+(Y-H/2)/{z})"));
+    let k = "clip((0.55-P)/0.1,0,1)";
+    format!("{}*(1-{k})+{}*{k}", plane_at("a", &cx, &cy), plane_at("b", &cx, &cy))
+}
+
+/// Dip: the outgoing picture goes to black (or white, faster and punchier), the next one comes
+/// back from it; exactly black or white in the middle.
+fn dip_expr(white: bool) -> String {
+    let m = "(1-abs(1-2*P))";
+    let e = if white { format!("pow({m},0.7)") } else { format!("({m}*{m}*(3-2*{m}))") };
+    let c = if white { "if(eq(PLANE,0),235,128)" } else { "if(eq(PLANE,0),16,128)" };
+    format!("if(gt(P,0.5),A,B)*(1-{e})+{c}*{e}")
+}
+
+fn xfade_of(style: TransitionStyle, d: f64, offset: f64) -> String {
+    let expr = match style {
+        TransitionStyle::Black => dip_expr(false),
+        TransitionStyle::Flash => dip_expr(true),
+        TransitionStyle::Whip => whip_expr(),
+        TransitionStyle::Zoom => zoom_expr(),
+        _ => return format!("xfade=transition=fade:duration={d:.3}:offset={offset:.3}"),
+    };
+    format!("xfade=transition=custom:duration={d:.3}:offset={offset:.3}:expr='{expr}'")
+}
+
+/// Filters that act only for a stretch of the output: `parts` are (from, to, option) fractions of
+/// `[t0, t0 + d]`.
+fn windows(filter: &str, t0: f64, d: f64, parts: &[(f64, f64, String)]) -> Vec<String> {
+    parts.iter().map(|(a, b, opt)| format!("{filter}={opt}:enable='between(t,{:.3},{:.3})'", t0 + a * d, t0 + b * d)).collect()
+}
+
+/// Motion blur and glitch windows for the boundary that starts at `t0` (output time).
+fn boundary_effects(kind: Kind, t0: f64, frame_w: u32) -> Vec<String> {
+    match kind {
+        Kind::Overlap(TransitionStyle::Whip, d) => {
+            windows("gblur", t0, d, &[(0.0, 0.25, "sigma=6:sigmaV=0:steps=2".into()), (0.25, 0.75, "sigma=30:sigmaV=0:steps=2".into()), (0.75, 1.0, "sigma=6:sigmaV=0:steps=2".into())])
+        }
+        Kind::Overlap(TransitionStyle::Zoom, d) => {
+            windows("gblur", t0, d, &[(0.2, 0.4, "sigma=3:steps=2".into()), (0.4, 0.6, "sigma=10:steps=2".into()), (0.6, 0.8, "sigma=3:steps=2".into())])
+        }
+        // t0 is the cut: the window runs half before it and half after.
+        Kind::Glitch(w) => {
+            let u = (frame_w / 60).clamp(3, 40) as i32;
+            let start = t0 - w / 2.0;
+            let mut v = windows(
+                "rgbashift",
+                start,
+                w,
+                &[
+                    (0.0, 0.3, format!("rh={}:bh={}:gv={}", -u, u, u / 2)),
+                    (0.3, 0.6, format!("rh={}:bh={}:gv={}:rv={}", -3 * u, 3 * u, -u, u / 2)),
+                    (0.6, 1.0, format!("rh={}:bh={}", u, -u)),
+                ],
+            );
+            v.extend(windows("noise", start, w, &[(0.3, 0.6, "alls=60:allf=t".into())]));
+            v
+        }
+        _ => vec![],
+    }
+}
+
+/// Per-piece picture chains (`pre` first, then speed, the common frame rate and size with
+/// letterboxing) and the join of them into `out`: a concat, or the boundaries one by one. Also
+/// the filters to run on the joined picture (motion blur, glitch). `lens` are output lengths.
+#[allow(clippy::too_many_arguments)]
+fn join_video_graph(pieces: &[Piece], speeds: &[f64], lens: &[f64], pre: &[String], fps: f64, (w, h): (u32, u32), kinds: &[Kind], out: &str) -> (String, Vec<String>) {
     let n = pieces.len();
     let pre = if pre.is_empty() { String::new() } else { format!("{},", pre.join(",")) };
+    let timebase = if kinds.iter().all(|k| *k == Kind::Hard) { "" } else { ",settb=AVTB" };
     let mut g: Vec<String> = (0..n)
         .map(|i| {
+            let speed = if is_one(speeds[i]) { String::new() } else { format!("setpts=(PTS-STARTPTS)/{},", num(speeds[i])) };
             format!(
-                "[{i}:v:0]{pre}fps={},scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{i}]",
+                "[{i}:v:0]{pre}{speed}fps={},scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS{timebase}[v{i}]",
                 fmt_fps(fps)
             )
         })
         .collect();
-    if fade > 0.0 {
-        // Each fade starts `fade` before the end of what has been joined so far.
-        let mut joined = pieces[0].length();
-        for (i, pc) in pieces.iter().enumerate().skip(1) {
-            let from = if i == 1 { "[v0]".to_string() } else { format!("[x{}]", i - 1) };
-            let to = if i == n - 1 { "[v]".to_string() } else { format!("[x{i}]") };
-            g.push(format!("{from}[v{i}]xfade=transition=fade:duration={fade:.3}:offset={:.3}{to}", joined - fade));
-            joined += pc.length() - fade;
-        }
-    } else {
+    let mut post: Vec<String> = Vec::new();
+    if kinds.iter().all(|k| *k == Kind::Hard) {
         let ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
-        g.push(format!("{ins}concat=n={n}:v=1:a=0[v]"));
+        g.push(format!("{ins}concat=n={n}:v=1:a=0{out}"));
+    } else {
+        // Each boundary starts at the length of what has been joined so far (minus the overlap).
+        let mut joined = lens[0];
+        for i in 1..n {
+            let from = if i == 1 { "[v0]".to_string() } else { format!("[x{}]", i - 1) };
+            let to = if i == n - 1 { out.to_string() } else { format!("[x{i}]") };
+            let kind = kinds[i - 1];
+            match kind {
+                Kind::Overlap(style, d) => {
+                    g.push(format!("{from}[v{i}]{}{to}", xfade_of(style, d, joined - d)));
+                    post.extend(boundary_effects(kind, joined - d, w));
+                }
+                Kind::Hard | Kind::Glitch(_) => {
+                    g.push(format!("{from}[v{i}]concat=n=2:v=1:a=0{to}"));
+                    post.extend(boundary_effects(kind, joined, w));
+                }
+            }
+            joined += lens[i] - kind.overlap();
+        }
     }
-    g.join(";")
+    (g.join(";"), post)
 }
 
 /// Per-piece audio (the ticked tracks mixed, 48 kHz, one layout, exactly the piece's length,
-/// silence when the piece has none), concatenated, then gain/normalisation, into `[a]`.
-fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[String], fade: f64) -> String {
+/// then its speed and volume; silence when the piece has none), joined, then the whole's
+/// gain/normalisation/fades `af`, into `[a]`. Overlapping boundaries crossfade; the others cut.
+#[allow(clippy::too_many_arguments)]
+fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64], tracks: &[Vec<usize>], mono: bool, af: &[String], kinds: &[Kind]) -> String {
     let layout = if mono { "mono" } else { "stereo" };
     let fmt = format!("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts={layout}");
     let mut g: Vec<String> = pieces
@@ -1037,9 +1426,11 @@ fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[S
         .enumerate()
         .map(|(i, (pc, t))| {
             let len = format!("{:.3}", pc.length());
-            let tail = format!("{fmt},apad=whole_dur={len},atrim=duration={len},asetpts=PTS-STARTPTS[a{i}]");
+            let own = piece_audio(speeds[i], vols[i]);
+            let own = if own.is_empty() { String::new() } else { format!(",{}", own.join(",")) };
+            let tail = format!("{fmt},apad=whole_dur={len},atrim=duration={len},asetpts=PTS-STARTPTS{own}[a{i}]");
             match t.len() {
-                0 => format!("anullsrc=r=48000:cl={layout},atrim=duration={len},asetpts=PTS-STARTPTS[a{i}]"),
+                0 => format!("anullsrc=r=48000:cl={layout},atrim=duration={:.3},asetpts=PTS-STARTPTS[a{i}]", lens[i]),
                 1 => format!("[{i}:a:{}]{tail}", t[0]),
                 n => {
                     let ins: String = t.iter().map(|k| format!("[{i}:a:{k}]")).collect();
@@ -1050,20 +1441,100 @@ fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[S
         .collect();
     let n = pieces.len();
     let last = if af.is_empty() { "[a]" } else { "[ac]" };
-    if fade > 0.0 {
+    if kinds.iter().all(|k| *k == Kind::Hard) {
+        let ins: String = (0..n).map(|i| format!("[a{i}]")).collect();
+        g.push(format!("{ins}concat=n={n}:v=0:a=1{last}"));
+    } else {
         for i in 1..n {
             let from = if i == 1 { "[a0]".to_string() } else { format!("[y{}]", i - 1) };
             let to = if i == n - 1 { last.to_string() } else { format!("[y{i}]") };
-            g.push(format!("{from}[a{i}]acrossfade=d={fade:.3}:c1=tri:c2=tri{to}"));
+            match kinds[i - 1] {
+                Kind::Overlap(_, d) => g.push(format!("{from}[a{i}]acrossfade=d={d:.3}:c1=tri:c2=tri{to}")),
+                _ => g.push(format!("{from}[a{i}]concat=n=2:v=0:a=1{to}")),
+            }
         }
-    } else {
-        let ins: String = (0..n).map(|i| format!("[a{i}]")).collect();
-        g.push(format!("{ins}concat=n={n}:v=0:a=1{last}"));
     }
     if !af.is_empty() {
         g.push(format!("[ac]{}[a]", af.join(",")));
     }
     g.join(";")
+}
+
+/// The 9:16 frame a source frame becomes: the centre of it, or all of it over a blurred copy.
+fn vertical_frame((w, h): (u32, u32), mode: Vertical) -> (u32, u32) {
+    match mode {
+        Vertical::Crop => {
+            if w * 16 > h * 9 {
+                ((h * 9 / 16) & !1, h)
+            } else {
+                (w, (w * 16 / 9) & !1)
+            }
+        }
+        _ => {
+            let s = w.min(h) & !1;
+            (s, even(s as f64 * 16.0 / 9.0))
+        }
+    }
+}
+
+/// Picture effects after the pieces are one: `head` filters, then (when vertical) the 9:16 frame
+/// from `frame` at `out`, then `tail`, as one graph from `inl` to `outl`. A tail ending in its own
+/// labels (the GIF split) passes `""`.
+fn fx_graph(inl: &str, head: &[String], mode: Vertical, frame: (u32, u32), out: (u32, u32), tail: &[String], outl: &str) -> String {
+    let mut f: Vec<String> = head.to_vec();
+    match mode {
+        Vertical::Off => {}
+        Vertical::Crop => {
+            let c = vertical_frame(frame, mode);
+            f.push(format!("crop={}:{}", c.0, c.1));
+            if c != out {
+                f.push(format!("scale={}:{}", out.0, out.1));
+            }
+            f.push("setsar=1".into());
+        }
+        Vertical::Blur => {
+            let (ow, oh) = out;
+            let (sw, sh) = (even(ow as f64 / 4.0), even(oh as f64 / 4.0));
+            let mut g = if f.is_empty() { String::new() } else { format!("{},", f.join(",")) };
+            g = format!(
+                "{g}split[b0][b1];[b0]scale={sw}:{sh}:force_original_aspect_ratio=increase,crop={sw}:{sh},gblur=sigma=6:steps=2,scale={ow}:{oh}[bg];[b1]scale={ow}:{oh}:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+            );
+            let t = if tail.is_empty() { String::new() } else { format!(",{}", tail.join(",")) };
+            return format!("{inl}{g}{t}{outl}");
+        }
+    }
+    f.extend(tail.iter().cloned());
+    if f.is_empty() {
+        f.push("null".into());
+    }
+    format!("{inl}{}{outl}", f.join(","))
+}
+
+/// The filters after the picture is final: colour, sharpness, letterbox bars, fades.
+fn picture_tail(o: &ExportOptions, out: (u32, u32), length: f64) -> Vec<String> {
+    let e = &o.effects;
+    let mut t: Vec<String> = Vec::new();
+    if e.pop {
+        t.push("eq=contrast=1.08:saturation=1.25".into());
+    }
+    if e.sharpen {
+        t.push("unsharp=5:5:0.8:5:5:0".into());
+    }
+    if e.bars && e.vertical == Vertical::Off {
+        let bar = (((out.1 as f64 - out.0 as f64 / 2.35) / 2.0) as i64).max(0) as u32 & !1;
+        if bar > 0 {
+            t.push(format!("drawbox=x=0:y=0:w={}:h={bar}:color=black:t=fill", out.0));
+            t.push(format!("drawbox=x=0:y={}:w={}:h={bar}:color=black:t=fill", out.1 - bar, out.0));
+        }
+    }
+    let (fi, fo) = fades(o, length);
+    if fi > 0.0 {
+        t.push(format!("fade=t=in:st=0:d={}", num(fi)));
+    }
+    if fo > 0.0 {
+        t.push(format!("fade=t=out:st={}:d={}", num(length - fo), num(fo)));
+    }
+    t
 }
 
 /// What decides whether pieces can be stream-copied into one file.
@@ -1081,7 +1552,7 @@ fn build_copy_join(j: &Join, o: &ExportOptions, caps: &Caps, length: f64) -> Res
     let tracks = join_tracks(j, o);
     let mut cuts: Vec<Plan> = Vec::new();
     for (i, (pc, pr)) in j.pieces.iter().zip(j.probes).enumerate() {
-        let c = ExportOptions { start: pc.start, end: pc.end, ..o.clone() };
+        let c = ExportOptions { start: pc.start, end: pc.end, playback_speed: None, volume: None, ..o.clone() };
         let cut = build(pr, &c, caps).map_err(|e| format!("Piece {}: {e}", i + 1))?;
         if cut.ext != cuts.first().map_or(cut.ext, |f| f.ext) {
             return Err("Stream copy needs pieces that fit the same container".into());
@@ -1102,19 +1573,54 @@ fn build_copy_join(j: &Join, o: &ExportOptions, caps: &Caps, length: f64) -> Res
     Ok(plan)
 }
 
-/// The crossfade in effect: only a join has one.
-fn fade_of(join: &Option<Join>, o: &ExportOptions) -> f64 {
-    if join.is_some() && o.crossfade.is_finite() { o.crossfade.max(0.0) } else { 0.0 }
+/// The transition of a join, checked, as the boundary kinds and their total overlap.
+fn join_kinds(j: &Join, o: &ExportOptions, caps: &Caps) -> Result<Vec<Kind>, String> {
+    if let Some(t) = o.transition {
+        if !t.seconds.is_finite() || t.seconds < 0.0 {
+            return Err("Transition length must be 0 or more".into());
+        }
+        if !transition_ok(t.style, caps) {
+            return Err(format!("{} isn't available in this ffmpeg build", t.style.label()));
+        }
+    }
+    Ok(boundary_kinds(j.pieces, o.transition))
 }
 
 fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) -> Result<Plan, String> {
-    let fade = fade_of(&join, o);
-    let length = match &join {
+    // Speed and volume: the selection's, or per piece in a join.
+    let (speeds, vols): (Vec<f64>, Vec<f64>) = match &join {
         Some(j) => {
-            if fade > 0.0 && o.goal == Goal::Copy {
-                return Err("Crossfade needs re-encoding".into());
+            let mut s = Vec::new();
+            let mut v = Vec::new();
+            for (i, pc) in j.pieces.iter().enumerate() {
+                s.push(speed_of(pc.speed).map_err(|e| format!("Piece {}: {e}", i + 1))?);
+                v.push(volume_of(pc.volume).map_err(|e| format!("Piece {}: {e}", i + 1))?);
             }
-            let mut total = 0.0;
+            (s, v)
+        }
+        None => (vec![speed_of(o.playback_speed)?], vec![volume_of(o.volume)?]),
+    };
+    let kinds = match &join {
+        Some(j) => join_kinds(j, o, caps)?,
+        None => vec![],
+    };
+    if let Some(n) = missing_effect(&o.effects, caps) {
+        return Err(format!("{} isn't available in this ffmpeg build", if n == "vertical" { "Vertical" } else { n }));
+    }
+    let all_one = speeds.iter().all(|s| is_one(*s));
+    let mut src_length = o.end - o.start;
+    let (length, lens): (f64, Vec<f64>) = match &join {
+        Some(j) => {
+            if o.goal == Goal::Copy {
+                if let Some(k) = kinds.iter().find_map(|k| match k {
+                    Kind::Overlap(s, _) => Some(s.label()),
+                    Kind::Glitch(_) => Some(TransitionStyle::Glitch.label()),
+                    Kind::Hard => None,
+                }) {
+                    return Err(format!("{k} needs re-encoding"));
+                }
+            }
+            let mut lens = Vec::new();
             for (i, (pc, pr)) in j.pieces.iter().zip(j.probes).enumerate() {
                 if !(pc.start.is_finite() && pc.end.is_finite()) || pc.start < 0.0 {
                     return Err(format!("Piece {}: invalid selection", i + 1));
@@ -1125,12 +1631,17 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 if pc.length() < 0.04 {
                     return Err(format!("Piece {} is too short", i + 1));
                 }
-                if pc.length() < 2.0 * fade {
-                    return Err(format!("Piece {} is shorter than 2 × {fade} s", i + 1));
-                }
-                total += pc.length();
+                lens.push(pc.length() / speeds[i]);
             }
-            total - (j.pieces.len() - 1) as f64 * fade
+            if let Some(t) = o.transition {
+                for (i, l) in lens.iter().enumerate() {
+                    let touched = (i > 0 && kinds[i - 1] != Kind::Hard) || kinds.get(i).is_some_and(|k| *k != Kind::Hard);
+                    if touched && *l < 2.0 * t.seconds {
+                        return Err(format!("Piece {} is shorter than 2 × {} s", i + 1, t.seconds));
+                    }
+                }
+            }
+            (lens.iter().sum::<f64>() - kinds.iter().map(|k| k.overlap()).sum::<f64>(), lens)
         }
         None => {
             if !(o.start.is_finite() && o.end.is_finite()) || o.start < 0.0 {
@@ -1139,21 +1650,36 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
             if p.duration > 0.0 && o.start >= p.duration {
                 return Err("The selection starts after the end of the clip".into());
             }
-            let length = o.end - o.start;
-            if length < 0.04 {
+            if src_length < 0.04 {
                 return Err("Select a longer range".into());
             }
-            length
+            (src_length / speeds[0], vec![])
         }
     };
+    if join.is_some() {
+        src_length = length;
+    }
+    if o.goal == Goal::Copy {
+        let vol_off = vols.iter().all(|v| is_one(*v));
+        if !all_one {
+            return Err("Speed needs re-encoding".into());
+        }
+        if !vol_off {
+            return Err("Volume needs re-encoding".into());
+        }
+        if o.effects.any() {
+            return Err("Effects need re-encoding".into());
+        }
+    }
+    let (speed, volume) = (speeds[0], vols[0]);
     let amap = match &join {
         Some(j) => join_audio_map(j, o),
-        None => audio_mapping(p, o)?,
+        None => audio_mapping(p, o, audio_filters(o, speed, volume, length))?,
     };
     let join_ag = match (&join, &amap) {
         (Some(j), Some(a)) => {
             let mono = o.channels == Channels::Mono || (o.channels == Channels::Auto && a.channels == 1);
-            Some(join_audio_graph(j.pieces, &join_tracks(j, o), mono, &audio_filters(o), fade_of(&join, o)))
+            Some(join_audio_graph(j.pieces, &speeds, &vols, &lens, &join_tracks(j, o), mono, &audio_filters(o, 1.0, 1.0, length), &kinds))
         }
         _ => None,
     };
@@ -1191,7 +1717,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
     let share = |pr: &Probe, len: f64| (pr.size > 0 && pr.duration > 0.0).then(|| (pr.size as f64 * (len / pr.duration).min(1.0)) as u64);
     let copy_bytes = match &join {
         Some(j) => j.pieces.iter().zip(j.probes).map(|(pc, pr)| share(pr, pc.length())).sum::<Option<u64>>(),
-        None => share(p, length),
+        None => share(p, src_length),
     };
     plan.summary.copy_bytes = copy_bytes;
 
@@ -1292,7 +1818,11 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
             if let Some(why) = format_unavailable(Format::Gif, caps) {
                 return Err(why);
             }
-            let display = v.display_size();
+            let mut display = v.display_size();
+            let vmode = o.effects.vertical;
+            if vmode != Vertical::Off {
+                display = vertical_frame((display.0 / 2 * 2, display.1 / 2 * 2), vmode);
+            }
             let src_fps = v.fps.max(1.0);
             let mut fps = match o.fps {
                 Pick::Auto => 15.0,
@@ -1316,11 +1846,23 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
             }
             let fps = fps.round().max(1.0);
             let height = ((display.1 as f64 * width as f64 / display.0 as f64 / 2.0).round() as u32 * 2).max(2);
-            let scale = if width < display.0 { format!(",scale={width}:-2:flags=lanczos") } else { String::new() };
+            let mut head: Vec<String> = Vec::new();
+            if !is_one(speed) {
+                head.push(format!("setpts=(PTS-STARTPTS)/{}", num(speed)));
+            }
+            head.push(format!("fps={fps}"));
+            if vmode == Vertical::Off && width < display.0 {
+                head.push(format!("scale={width}:-2:flags=lanczos"));
+            }
+            let mut tail = picture_tail(o, (width, height), length);
+            tail.push("split[s0][s1]".into());
+            let src_frame = v.display_size();
+            let src_frame = (src_frame.0 / 2 * 2, src_frame.1 / 2 * 2);
             plan.ext = "gif";
             plan.vmap = Some("[v]".into());
             plan.video_graph = Some(format!(
-                "[0:v:0]fps={fps}{scale},split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[v]"
+                "{};[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[v]",
+                fx_graph("[0:v:0]", &head, vmode, src_frame, (width, height), &tail, "")
             ));
             plan.video = s(&["-c:v", "gif"]);
             plan.audio = s(&["-an"]);
@@ -1389,6 +1931,12 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         chain.push("vflip".into());
     }
     let pre = chain.clone();
+    // Vertical output: the 9:16 frame is the picture's size from here on.
+    let vmode = o.effects.vertical;
+    let src_frame = (disp.0 / 2 * 2, disp.1 / 2 * 2);
+    if vmode != Vertical::Off {
+        disp = vertical_frame(src_frame, vmode);
+    }
     let src_short = disp.0.min(disp.1);
     let custom: Option<(u32, u32)> = match (o.width.filter(|x| *x > 0), o.height.filter(|x| *x > 0)) {
         (None, None) => None,
@@ -1494,32 +2042,41 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
 
     // A join scales every piece to `out` itself (letterboxed), so the chain stops at `pre`.
     let joined = join.is_some();
-    if !joined && fps + 0.01 < src_fps {
+    if !joined && !is_one(speed) {
+        chain.push(format!("setpts=(PTS-STARTPTS)/{}", num(speed)));
+    }
+    if !joined && (fps + 0.01 < src_fps || !is_one(speed)) {
         chain.push(format!("fps={}", fmt_fps(fps)));
     }
+    let scaling = !joined && vmode == Vertical::Off;
     let out = if let Some(c) = custom {
-        if c != disp && !joined {
+        if c != disp && scaling {
             chain.push(format!("scale={}:{}", c.0, c.1));
         }
         c
     } else if short < src_short {
-        if !joined {
+        if scaling {
             chain.push(if disp.0 >= disp.1 { format!("scale=-2:{short}") } else { format!("scale={short}:-2") });
         }
         scaled(disp, short)
     } else {
-        if !joined && (disp.0 % 2 == 1 || disp.1 % 2 == 1) {
+        if scaling && (disp.0 % 2 == 1 || disp.1 % 2 == 1) {
             chain.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
         }
         (disp.0 / 2 * 2, disp.1 / 2 * 2)
     };
+    let tail = picture_tail(o, out, length);
     if let Some(j) = &join {
-        plan.video_graph = Some(join_video_graph(j.pieces, &pre, fps, out, fade_of(&join, o)));
+        // The pieces are joined at the source frame size when the output is vertical.
+        let size = if vmode == Vertical::Off { out } else { src_frame };
+        let (g, post) = join_video_graph(j.pieces, &speeds, &lens, &pre, fps, size, &kinds, "[j]");
+        let staged = vmode != Vertical::Off || !tail.is_empty() || !post.is_empty();
+        plan.video_graph = Some(if staged { format!("{g};{}", fx_graph("[j]", &post, vmode, size, out, &tail, "[v]")) } else { g.replace("[j]", "[v]") });
         plan.vmap = Some("[v]".into());
-    } else if chain.is_empty() {
+    } else if chain.is_empty() && tail.is_empty() && vmode == Vertical::Off {
         plan.vmap = Some("0:v:0".into());
     } else {
-        plan.video_graph = Some(format!("[0:v:0]{}[v]", chain.join(",")));
+        plan.video_graph = Some(fx_graph("[0:v:0]", &chain, vmode, src_frame, out, &tail, "[v]"));
         plan.vmap = Some("[v]".into());
     }
     plan.video = encoder_base(&enc, o.speed, matches!(container, Container::Mp4 | Container::Mov));
@@ -1621,6 +2178,7 @@ mod tests {
         Caps {
             encoders: ["libx264", "libx265", "libsvtav1", "libvpx-vp9", "libopus", "aac", "libmp3lame", "gif"].iter().map(|s| s.to_string()).collect(),
             hw: vec![],
+            ..Caps::default()
         }
     }
     fn opts(start: f64, end: f64, goal: Goal, format: Format) -> ExportOptions {
@@ -1871,7 +2429,7 @@ mod tests {
         o.gpu = false;
         assert_eq!(build(&p, &o, &c).unwrap().encoder.as_deref(), Some("libx264"));
         // Missing encoders are reported, with a reason per format.
-        let bare = Caps { encoders: ["aac", "gif"].iter().map(|s| s.to_string()).collect(), hw: vec![] };
+        let bare = Caps { encoders: ["aac", "gif"].iter().map(|s| s.to_string()).collect(), hw: vec![], ..Caps::default() };
         assert!(build(&p, &o, &bare).unwrap_err().contains("x264"));
         assert_eq!(format_unavailable(Format::Mp4Av1, &bare).unwrap(), "This ffmpeg build has no SVT-AV1 encoder (libsvtav1)");
         assert!(format_unavailable(Format::Gif, &bare).is_none());
@@ -2136,7 +2694,7 @@ mod tests {
     // ---------- joins ----------
 
     fn piece(input: &str, start: f64, end: f64) -> Piece {
-        Piece { input: PathBuf::from(input), start, end }
+        Piece { input: PathBuf::from(input), start, end, speed: None, volume: None }
     }
     fn join(pieces: &[Piece], probes: &[&Probe], o: &ExportOptions) -> Result<Plan, String> {
         build_join(pieces, probes, o, &caps())
@@ -2180,7 +2738,7 @@ mod tests {
         let pieces = [piece("a.mp4", 1.0, 5.0), piece("b.mp4", 10.0, 15.0)];
         let mut o = opts(0.0, 0.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
         let hard = join(&pieces, &[&p, &p], &o).unwrap();
-        o.crossfade = 0.5;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 0.5, scope: Scope::All });
         let plan = join(&pieces, &[&p, &p], &o).unwrap();
         assert_eq!((hard.length, plan.length, plan.summary.length), (9.0, 8.5, 8.5));
         let runs = jargv(&plan);
@@ -2206,7 +2764,7 @@ mod tests {
         let c = clip(20.0, 1080, 1920, 30.0, vec![track("opus", 1)]);
         let pieces = [piece("a.mp4", 0.0, 5.0), piece("b.mkv", 2.0, 6.0), piece("c.mp4", 0.0, 3.0)];
         let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::High }, Format::Mp4H264);
-        o.crossfade = 1.0;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 1.0, scope: Scope::All });
         let plan = join(&pieces, &[&a, &b, &c], &o).unwrap();
         assert_eq!(plan.length, 10.0);
         let runs = jargv(&plan);
@@ -2227,7 +2785,7 @@ mod tests {
     fn crossfade_without_any_audio_has_no_audio_graph() {
         let v = clip(30.0, 1280, 720, 30.0, vec![]);
         let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
-        o.crossfade = 0.5;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 0.5, scope: Scope::All });
         let plan = join(&[piece("a.mp4", 0.0, 3.0), piece("b.mp4", 0.0, 3.0)], &[&v, &v], &o).unwrap();
         let g = jargv(&plan).remove(0);
         assert!(g.contains("xfade") && !g.contains("acrossfade") && g.contains("-an"), "{g}");
@@ -2238,7 +2796,7 @@ mod tests {
     fn crossfade_rejections() {
         let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
         let mut o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
-        o.crossfade = 0.5;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 0.5, scope: Scope::All });
         let two = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
         assert_eq!(join(&two, &[&p, &p], &o).unwrap_err(), "Crossfade needs re-encoding");
         o.goal = Goal::Size { mb: 10.0 };
@@ -2252,7 +2810,7 @@ mod tests {
         let one = join(&[piece("a.mp4", 0.0, 0.5)], &[&p], &o).unwrap();
         assert_eq!(one.length, 0.5);
         // Off means a hard cut, whatever the length.
-        o.crossfade = 0.0;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 0.0, scope: Scope::All });
         assert_eq!(join(&short, &[&p, &p, &p], &o).unwrap().length, 8.9);
     }
 
@@ -2398,5 +2956,378 @@ mod tests {
         assert_eq!(name(1), PathBuf::from("/o/clip-1-2.mp4"));
         assert_eq!(name(2), PathBuf::from("/o/clip-2-3.mp4"));
         assert_eq!(name(3), PathBuf::from("/o/clip-3.mp4"));
+    }
+
+    // ---------- speed, volume, transitions, effects ----------
+
+    fn tr(style: TransitionStyle, seconds: f64, scope: Scope) -> Option<Transition> {
+        Some(Transition { style, seconds, scope })
+    }
+    fn src() -> Probe {
+        clip(60.0, 1920, 1080, 60.0, vec![track("aac", 2)])
+    }
+
+    #[test]
+    fn defaults_reproduce_todays_command_lines() {
+        let p = src();
+        let base = opts(2.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let explicit = ExportOptions { playback_speed: Some(1.0), volume: Some(1.0), effects: Effects::default(), transition: None, ..base.clone() };
+        assert_eq!(argv(&build(&p, &base, &caps()).unwrap()), argv(&build(&p, &explicit, &caps()).unwrap()));
+        let a = argv(&build(&p, &base, &caps()).unwrap()).remove(0);
+        assert!(a.contains("-ss 2.000 -i in put.mkv -t 8.000 -map 0:v:0 -map 0:a:0") && !a.contains("filter_complex"), "{a}");
+        // A one-piece join with a transition set is the plain clip.
+        let ps = [piece("a.mp4", 0.0, 3.0), piece("b.mp4", 0.0, 3.0)];
+        let mut o = base.clone();
+        let plain = jargv(&join(&ps, &[&p, &p], &o).unwrap());
+        o.transition = tr(TransitionStyle::Cut, 1.0, Scope::All);
+        assert_eq!(jargv(&join(&ps, &[&p, &p], &o).unwrap()), plain);
+        o.transition = tr(TransitionStyle::Whip, 1.0, Scope::Videos);
+        assert_eq!(jargv(&join(&[piece("a.mp4", 0.0, 3.0), piece("a.mp4", 4.0, 7.0)], &[&p, &p], &o).unwrap()).len(), 1);
+    }
+
+    #[test]
+    fn speed_is_setpts_atempo_and_the_output_length() {
+        let p = src();
+        let mut o = opts(2.0, 10.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        o.playback_speed = Some(2.0);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.length, plan.summary.length), (4.0, 4.0));
+        let runs = argv(&plan);
+        // Two-pass: both passes read the same 4 s of output from 8 s of source.
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].contains("-ss 2.000 -i in put.mkv -t 4.000 -filter_complex [0:v:0]setpts=(PTS-STARTPTS)/2,fps=60[v] -map [v]") && !runs[0].contains("atempo"), "{}", runs[0]);
+        assert!(runs[1].contains("[0:v:0]setpts=(PTS-STARTPTS)/2,fps=60[v];[0:a:0]atempo=2[a]"), "{}", runs[1]);
+        // The goal is spent on the output length: same bitrate as a 4 s clip.
+        let same = build(&p, &opts(0.0, 4.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
+        assert_eq!(plan.summary.video_kbps, same.summary.video_kbps);
+        // Slow motion keeps the frame rate and chains atempo outside 0.5-2.
+        for (s, a) in [(0.5, "atempo=0.5"), (0.25, "atempo=0.5,atempo=0.5"), (4.0, "atempo=2,atempo=2"), (3.0, "atempo=2,atempo=1.5"), (0.4, "atempo=0.5,atempo=0.8")] {
+            o.playback_speed = Some(s);
+            let plan = build(&p, &o, &caps()).unwrap();
+            assert!((plan.length - 8.0 / s).abs() < 1e-9);
+            assert!(argv(&plan)[1].contains(&format!("[0:a:0]{a}[a]")), "{s}: {}", argv(&plan)[1]);
+        }
+        // With a lower output frame rate, fps is set once.
+        o.playback_speed = Some(0.5);
+        o.fps = Pick::Value(30);
+        assert!(argv(&build(&p, &o, &caps()).unwrap())[1].contains("setpts=(PTS-STARTPTS)/0.5,fps=30[v]"), "{}", argv(&build(&p, &o, &caps()).unwrap())[1]);
+        // Audio formats and GIF follow the output length too.
+        let mut m = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp3);
+        m.playback_speed = Some(2.0);
+        let plan = build(&p, &m, &caps()).unwrap();
+        assert_eq!(plan.length, 5.0);
+        assert!(argv(&plan)[0].contains("atempo=2"));
+        let mut g = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+        g.playback_speed = Some(2.0);
+        let plan = build(&p, &g, &caps()).unwrap();
+        assert_eq!(plan.length, 5.0);
+        assert!(argv(&plan)[0].contains("[0:v:0]setpts=(PTS-STARTPTS)/2,fps=15,scale=480:-2:flags=lanczos,split"), "{}", argv(&plan)[0]);
+    }
+
+    #[test]
+    fn speed_and_volume_rejections_and_ranges() {
+        let p = src();
+        let mut o = opts(0.0, 10.0, Goal::Copy, Format::Mp4H264);
+        o.playback_speed = Some(2.0);
+        assert_eq!(build(&p, &o, &caps()).unwrap_err(), "Speed needs re-encoding");
+        o.playback_speed = None;
+        o.volume = Some(0.5);
+        assert_eq!(build(&p, &o, &caps()).unwrap_err(), "Volume needs re-encoding");
+        o.volume = Some(1.0);
+        assert!(build(&p, &o, &caps()).is_ok(), "speed 1 and volume 1 are no-ops");
+        o.effects.pop = true;
+        assert_eq!(build(&p, &o, &caps()).unwrap_err(), "Effects need re-encoding");
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+        for bad in [0.1, 5.0, f64::NAN] {
+            o.playback_speed = Some(bad);
+            assert_eq!(build(&p, &o, &caps()).unwrap_err(), "Speed must be between 0.25 and 4");
+        }
+        o.playback_speed = None;
+        o.volume = Some(2.5);
+        assert_eq!(build(&p, &o, &caps()).unwrap_err(), "Volume must be between 0 and 2");
+        // Stream-copy joins refuse per-piece speed, and name the piece.
+        let mut fast = piece("b.mp4", 0.0, 4.0);
+        fast.speed = Some(2.0);
+        let c = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+        assert_eq!(join(&[piece("a.mp4", 0.0, 4.0), fast.clone()], &[&p, &p], &c).unwrap_err(), "Speed needs re-encoding");
+        fast.speed = Some(9.0);
+        let e = join(&[piece("a.mp4", 0.0, 4.0), fast], &[&p, &p], &o).unwrap_err();
+        assert_eq!(e, "Piece 2: Speed must be between 0.25 and 4");
+    }
+
+    #[test]
+    fn volume_is_a_gain_before_the_other_audio_filters() {
+        let p = src();
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.volume = Some(0.5);
+        o.gain_db = 3.0;
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert!(a.contains("[0:a:0]volume=0.5,volume=3dB[a]"), "{a}");
+        o.volume = Some(0.0);
+        o.gain_db = 0.0;
+        assert!(argv(&build(&p, &o, &caps()).unwrap())[0].contains("[0:a:0]volume=0[a]"));
+        // No audio at all: nothing to filter.
+        let v = clip(60.0, 1920, 1080, 30.0, vec![]);
+        o.volume = Some(0.5);
+        assert!(!argv(&build(&v, &o, &caps()).unwrap())[0].contains("volume"));
+    }
+
+    #[test]
+    fn pieces_have_their_own_speed_volume_and_the_join_adds_up_lengths() {
+        let p = src();
+        let mut a = piece("a.mp4", 0.0, 4.0);
+        a.speed = Some(2.0);
+        let mut b = piece("b.mp4", 10.0, 14.0);
+        b.speed = Some(0.5);
+        b.volume = Some(0.0);
+        let c = piece("c.mp4", 0.0, 3.0);
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let plan = join(&[a.clone(), b.clone(), c.clone()], &[&p, &p, &p], &o).unwrap();
+        assert_eq!(plan.length, 2.0 + 8.0 + 3.0);
+        let g = jargv(&plan).remove(0);
+        let g = graph_of(&g);
+        assert!(g.contains("[0:v:0]setpts=(PTS-STARTPTS)/2,fps=60,scale") && g.contains("[1:v:0]setpts=(PTS-STARTPTS)/0.5,fps=60,scale") && g.contains("[2:v:0]fps=60,scale"), "{g}");
+        assert!(g.contains("atrim=duration=4.000,asetpts=PTS-STARTPTS,atempo=2[a0]") && g.contains("asetpts=PTS-STARTPTS,atempo=0.5,volume=0[a1]"), "{g}");
+        assert!(g.contains("[v0][v1][v2]concat=n=3:v=1:a=0[v]"), "{g}");
+        // The options' own speed/volume do not apply to a join.
+        o.playback_speed = Some(4.0);
+        assert_eq!(join(&[a.clone(), b.clone(), c.clone()], &[&p, &p, &p], &o).unwrap().length, 13.0);
+        // Overlaps come off the output lengths: 2 + 8 + 3 - 0.5 - 0.5.
+        o.transition = tr(TransitionStyle::Flash, 0.5, Scope::All);
+        let plan = join(&[a, b, c], &[&p, &p, &p], &o).unwrap();
+        assert_eq!(plan.length, 12.0);
+        // A silent piece (no track) is as long as its output.
+        let n = clip(30.0, 1280, 720, 30.0, vec![]);
+        let mut s = piece("n.mp4", 0.0, 4.0);
+        s.speed = Some(2.0);
+        let g = jargv(&join(&[piece("a.mp4", 0.0, 2.0), s], &[&p, &n], &o).unwrap()).remove(0);
+        assert!(graph_of(&g).contains("anullsrc=r=48000:cl=stereo,atrim=duration=2.000"), "{g}");
+    }
+
+    #[test]
+    fn every_transition_style_builds_its_graph() {
+        let p = src();
+        let ps = [piece("a.mp4", 0.0, 5.0), piece("b.mp4", 0.0, 5.0)];
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let mk = |o: &ExportOptions| {
+            let plan = join(&ps, &[&p, &p], o).unwrap();
+            (plan.length, graph_of(&jargv(&plan).remove(0)).to_string())
+        };
+        o.transition = tr(TransitionStyle::Crossfade, 0.5, Scope::All);
+        let (len, g) = mk(&o);
+        assert!(len == 9.5 && g.contains("xfade=transition=fade:duration=0.500:offset=4.500[v]") && g.contains("[a0][a1]acrossfade=d=0.500:c1=tri:c2=tri[a]"), "{g}");
+        for style in [TransitionStyle::Black, TransitionStyle::Flash] {
+            o.transition = tr(style, 0.4, Scope::All);
+            let (len, g) = mk(&o);
+            assert!(len == 9.6 && g.contains("xfade=transition=custom:duration=0.400:offset=4.600:expr='if(gt(P,0.5),A,B)*(1-") && g.contains("[a0][a1]acrossfade=d=0.400"), "{g}");
+            assert!(g.contains(if style == TransitionStyle::Flash { "pow((1-abs(1-2*P)),0.7)" } else { "(1-abs(1-2*P))*(1-abs(1-2*P))" }), "{g}");
+            assert!(g.contains(if style == TransitionStyle::Flash { "if(eq(PLANE,0),235,128)" } else { "if(eq(PLANE,0),16,128)" }));
+            assert!(g.contains("settb=AVTB[v0]"), "xfade needs one timebase: {g}");
+        }
+        o.transition = tr(TransitionStyle::Whip, 0.3, Scope::All);
+        let (len, g) = mk(&o);
+        assert!(len == 9.7 && g.contains("xfade=transition=custom:duration=0.300:offset=4.700:expr='if(lt(X+") && g.contains("[v0][v1]xfade") && g.contains("[j];[j]gblur=sigma=6:sigmaV=0:steps=2:enable='between(t,4.700,4.775)',gblur=sigma=30:sigmaV=0:steps=2:enable='between(t,4.775,4.925)'"), "{g}");
+        assert!(g.contains("acrossfade=d=0.300"), "{g}");
+        o.transition = tr(TransitionStyle::Zoom, 0.5, Scope::All);
+        let (len, g) = mk(&o);
+        assert!(len == 9.5 && g.contains("a0(") && g.contains("b0(") && g.contains("clip((0.55-P)/0.1,0,1)") && g.contains("gblur=sigma=10:steps=2:enable='between(t,4.700,4.800)'"), "{g}");
+        // Glitch: a hard cut underneath, audio concatenated, effects in a window around the cut.
+        o.transition = tr(TransitionStyle::Glitch, 0.2, Scope::All);
+        let (len, g) = mk(&o);
+        assert!(len == 10.0 && g.contains("[v0][v1]concat=n=2:v=1:a=0[j]") && g.contains("[a0][a1]concat=n=2:v=0:a=1[a]") && !g.contains("xfade") && !g.contains("acrossfade"), "{g}");
+        assert!(g.contains("rgbashift=rh=-") && g.contains("enable='between(t,4.900,4.960)'") && g.contains("noise=alls=60:allf=t:enable='between(t,4.960,5.020)'"), "{g}");
+        // Cut: nothing at all.
+        o.transition = tr(TransitionStyle::Cut, 0.5, Scope::All);
+        let (len, g) = mk(&o);
+        assert!(len == 10.0 && g.contains("[v0][v1]concat=n=2:v=1:a=0[v]") && !g.contains("xfade"), "{g}");
+        // Zero seconds is no transition.
+        o.transition = tr(TransitionStyle::Flash, 0.0, Scope::All);
+        assert_eq!(mk(&o).0, 10.0);
+    }
+
+    #[test]
+    fn scope_decides_which_boundaries_get_the_transition() {
+        let p = src();
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 10.0, 14.0), piece("b.mp4", 0.0, 4.0), piece("b.mp4", 8.0, 12.0)];
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.transition = tr(TransitionStyle::Crossfade, 1.0, Scope::Videos);
+        let plan = join(&ps, &[&p, &p, &p, &p], &o).unwrap();
+        assert_eq!(plan.length, 15.0, "only the a -> b boundary overlaps");
+        let g = jargv(&plan).remove(0);
+        let g = graph_of(&g);
+        // Hard cuts are concats, in order, around the single xfade.
+        assert!(g.contains("[v0][v1]concat=n=2:v=1:a=0[x1];[x1][v2]xfade=transition=fade:duration=1.000:offset=7.000[x2];[x2][v3]concat=n=2:v=1:a=0[v]"), "{g}");
+        assert!(g.contains("[a0][a1]concat=n=2:v=0:a=1[y1];[y1][a2]acrossfade=d=1.000:c1=tri:c2=tri[y2];[y2][a3]concat=n=2:v=0:a=1[a]"), "{g}");
+        o.transition = tr(TransitionStyle::Crossfade, 1.0, Scope::All);
+        assert_eq!(join(&ps, &[&p, &p, &p, &p], &o).unwrap().length, 13.0);
+        // The same file twice in a row with `videos`: a plain concat, byte for byte.
+        let same = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 10.0, 14.0)];
+        o.transition = tr(TransitionStyle::Crossfade, 1.0, Scope::Videos);
+        let with = jargv(&join(&same, &[&p, &p], &o).unwrap());
+        o.transition = None;
+        assert_eq!(with, jargv(&join(&same, &[&p, &p], &o).unwrap()));
+    }
+
+    #[test]
+    fn transition_rejections_and_piece_length() {
+        let p = src();
+        let mut o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+        let two = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        for (style, msg) in [
+            (TransitionStyle::Crossfade, "Crossfade needs re-encoding"),
+            (TransitionStyle::Whip, "Whip needs re-encoding"),
+            (TransitionStyle::Glitch, "Glitch needs re-encoding"),
+        ] {
+            o.transition = tr(style, 0.5, Scope::All);
+            assert_eq!(join(&two, &[&p, &p], &o).unwrap_err(), msg);
+        }
+        // A copy join whose boundaries are all hard cuts under `videos` is still a copy.
+        o.transition = tr(TransitionStyle::Zoom, 0.5, Scope::Videos);
+        assert!(join(&[piece("a.mp4", 0.0, 4.0), piece("a.mp4", 5.0, 9.0)], &[&p, &p], &o).unwrap().is_copy_join());
+        o.goal = Goal::Quality { level: Level::Low };
+        // The piece is named (1-based); a piece next to no applied boundary is not checked.
+        o.transition = tr(TransitionStyle::Whip, 0.5, Scope::Videos);
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 5.0, 5.6), piece("b.mp4", 0.0, 4.0)];
+        assert!(join(&ps, &[&p, &p, &p], &o).unwrap_err().starts_with("Piece 2 is shorter than 2 × 0.5"));
+        let ps = [piece("a.mp4", 0.0, 0.6), piece("a.mp4", 5.0, 9.0), piece("b.mp4", 0.0, 4.0)];
+        assert_eq!(join(&ps, &[&p, &p, &p], &o).unwrap().length, 8.6 + 0.0 - 0.0 + 0.0 - 0.5 + 0.0 - 0.0 + 0.0 + 0.0 + 0.0 + 0.0 + 0.0 + 0.0 - 0.0 + 0.0 + 0.0 + 0.0 + 0.0, "unchecked piece 1 and a 0.5 s overlap");
+        // Speed counts: 4 s of source at 4x is 1 s, too short for a 1 s transition.
+        let mut fast = piece("b.mp4", 0.0, 4.0);
+        fast.speed = Some(4.0);
+        o.transition = tr(TransitionStyle::Flash, 1.0, Scope::All);
+        assert!(join(&[piece("a.mp4", 0.0, 4.0), fast], &[&p, &p], &o).unwrap_err().starts_with("Piece 2 is shorter than 2 × 1"));
+        // A build without the filter says so.
+        let bare = Caps { filters: ["concat".to_string()].into(), ..caps() };
+        o.transition = tr(TransitionStyle::Crossfade, 0.5, Scope::All);
+        let e = build_join(&two, &[&p, &p], &o, &bare).unwrap_err();
+        assert_eq!(e, "Crossfade isn't available in this ffmpeg build");
+        assert_eq!(unavailable_transitions(&bare), ["crossfade", "black", "flash", "whip", "zoom", "glitch"]);
+        assert!(unavailable_transitions(&caps()).is_empty());
+        let some = Caps { filters: ["xfade", "acrossfade", "gblur", "concat", "rgbashift", "noise"].map(String::from).into(), xfade: ["fade", "custom"].map(String::from).into(), ..caps() };
+        assert!(unavailable_transitions(&some).is_empty());
+        let old = Caps { xfade: ["fade"].map(String::from).into(), ..some };
+        assert_eq!(unavailable_transitions(&old), ["black", "flash", "whip", "zoom"]);
+    }
+
+    #[test]
+    fn effect_filters_in_order() {
+        let p = src();
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects = Effects { fade_in: 1.0, fade_out: 2.0, bars: true, pop: true, sharpen: true, vertical: Vertical::Off };
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        // 1920x1080: bars of (1080 - 1920/2.35) / 2 = 131 -> 130 px, after the colour work, fades last.
+        assert!(
+            a.contains("[0:v:0]eq=contrast=1.08:saturation=1.25,unsharp=5:5:0.8:5:5:0,drawbox=x=0:y=0:w=1920:h=130:color=black:t=fill,drawbox=x=0:y=950:w=1920:h=130:color=black:t=fill,fade=t=in:st=0:d=1,fade=t=out:st=8:d=2[v]"),
+            "{a}"
+        );
+        assert!(a.contains("[0:a:0]afade=t=in:st=0:d=1,afade=t=out:st=8:d=2[a]"), "{a}");
+        // Fades follow the output length (speed), and never exceed it.
+        o.playback_speed = Some(2.0);
+        o.effects = Effects { fade_in: 3.0, fade_out: 3.0, ..Effects::default() };
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert!(a.contains("fade=t=in:st=0:d=2.5,fade=t=out:st=2.5:d=2.5"), "{a}");
+        // Bars on a frame wider than 2.35:1 do nothing.
+        let wide = clip(60.0, 2560, 1080, 60.0, vec![]);
+        let mut b = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        b.effects.bars = true;
+        assert!(!argv(&build(&wide, &b, &caps()).unwrap())[0].contains("drawbox"));
+        // Joins: effects come after the join, at the output size and length.
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        let mut j = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        j.effects = Effects { fade_out: 1.0, pop: true, ..Effects::default() };
+        let g = jargv(&join(&ps, &[&p, &p], &j).unwrap()).remove(0);
+        assert!(graph_of(&g).contains("[v0][v1]concat=n=2:v=1:a=0[j];[j]eq=contrast=1.08:saturation=1.25,fade=t=out:st=7:d=1[v]"), "{g}");
+        assert!(graph_of(&g).contains("[a0][a1]concat=n=2:v=0:a=1[ac];[ac]afade=t=out:st=7:d=1[a]"), "{g}");
+        // A build without the filters refuses what is on, and only that.
+        let bare = Caps { filters: ["fade", "afade"].map(String::from).into(), ..caps() };
+        assert_eq!(unavailable_effects(&bare), ["bars", "pop", "sharpen", "vertical"]);
+        assert!(unavailable_effects(&caps()).is_empty());
+        let mut e = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        e.effects.fade_in = 1.0;
+        assert!(build(&p, &e, &bare).is_ok());
+        e.effects.sharpen = true;
+        assert_eq!(build(&p, &e, &bare).unwrap_err(), "sharpen isn't available in this ffmpeg build");
+    }
+
+    #[test]
+    fn vertical_output_dimensions_and_graphs() {
+        let p = src();
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects.vertical = Vertical::Crop;
+        let plan = build(&p, &o, &caps()).unwrap();
+        // 1920x1080 -> the centre 606x1080 (even, 9:16 to within a pixel), no scaling at source size.
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(606), Some(1080)));
+        assert!(argv(&plan)[0].contains("[0:v:0]crop=606:1080,setsar=1[v]"), "{}", argv(&plan)[0]);
+        // The resolution is the short side of the vertical frame; never above the source's.
+        o.resolution = Pick::Value(540);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(540), Some(962)));
+        assert!(argv(&plan)[0].contains("crop=606:1080,scale=540:962,setsar=1[v]"), "{}", argv(&plan)[0]);
+        o.resolution = Pick::Value(1080);
+        assert_eq!(build(&p, &o, &caps()).unwrap().summary.width, Some(606));
+        // Blur: the whole picture over a blurred, zoomed copy, at 1080 x 1920.
+        o.effects.vertical = Vertical::Blur;
+        o.resolution = Pick::Auto;
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(1080), Some(1920)));
+        let a = argv(&plan).remove(0);
+        assert!(
+            a.contains("[0:v:0]split[b0][b1];[b0]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,gblur=sigma=6:steps=2,scale=1080:1920[bg];[b1]scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v]"),
+            "{a}"
+        );
+        // Bars are ignored when vertical; fades still apply after.
+        o.effects.bars = true;
+        o.effects.fade_in = 1.0;
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert!(!a.contains("drawbox") && a.contains("setsar=1,fade=t=in:st=0:d=1[v]"), "{a}");
+        // A portrait source: crop takes the middle band of its height.
+        let tall = clip(60.0, 1080, 2400, 30.0, vec![]);
+        let mut c = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        c.effects.vertical = Vertical::Crop;
+        assert_eq!(build(&tall, &c, &caps()).unwrap().summary.height, Some(1920));
+        // Auto's ladder works on the vertical pixel count: 10 MB / 60 s fits 720p30 as 1280x720
+        // but only the smaller vertical frame is chosen from the same bits.
+        let mut s = opts(0.0, 60.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        let flat = build(&p, &s, &caps()).unwrap();
+        s.effects.vertical = Vertical::Crop;
+        let vert = build(&p, &s, &caps()).unwrap();
+        let px = |x: &Plan| x.summary.width.unwrap() as f64 * x.summary.height.unwrap() as f64 * x.summary.fps.unwrap();
+        assert!(px(&vert) < px(&flat) || vert.summary.height >= flat.summary.height, "{:?} {:?}", vert.summary, flat.summary);
+        let bpp_of = |x: &Plan| x.video_bps().unwrap() as f64 / px(x);
+        assert!(bpp_of(&vert) >= 0.04, "bits per pixel use the real vertical frame: {}", bpp_of(&vert));
+        // Joined pieces are joined at the source frame, then made vertical; GIF too.
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        let mut j = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        j.effects.vertical = Vertical::Crop;
+        let g = jargv(&join(&ps, &[&p, &p], &j).unwrap()).remove(0);
+        assert!(graph_of(&g).contains("scale=1920:1080:force_original_aspect_ratio") && graph_of(&g).contains("[j];[j]crop=606:1080,setsar=1[v]"), "{g}");
+        let mut gif = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+        gif.effects = Effects { vertical: Vertical::Crop, fade_in: 0.5, ..Effects::default() };
+        let plan = build(&p, &gif, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(480), Some(856)));
+        assert!(argv(&plan)[0].contains("[0:v:0]fps=15,crop=606:1080,scale=480:856,setsar=1,fade=t=in:st=0:d=0.5,split[s0][s1];[s0]palettegen"), "{}", argv(&plan)[0]);
+    }
+
+    #[test]
+    fn options_arrive_as_the_frontend_sends_them() {
+        let o: ExportOptions = serde_json::from_str(
+            r#"{"speed":2,"volume":0.5,"transition":{"style":"whip","seconds":0.3,"scope":"all"},"effects":{"fadeIn":1,"fadeOut":0,"bars":true,"pop":false,"sharpen":false,"vertical":"blur"}}"#,
+        )
+        .unwrap();
+        assert_eq!((o.playback_speed, o.volume, o.speed), (Some(2.0), Some(0.5), Speed::Balanced));
+        assert_eq!(o.transition, tr(TransitionStyle::Whip, 0.3, Scope::All));
+        assert_eq!(o.effects, Effects { fade_in: 1.0, bars: true, vertical: Vertical::Blur, ..Effects::default() });
+        // The encoder preset is still the string `speed`; null effects and speed are off.
+        let o: ExportOptions = serde_json::from_str(r#"{"speed":"smallest","playbackSpeed":1.5,"effects":null,"transition":null}"#).unwrap();
+        assert_eq!((o.speed, o.playback_speed, o.effects.any(), o.transition), (Speed::Smallest, Some(1.5), false, None));
+        let o: ExportOptions = serde_json::from_str(r#"{"speed":null,"crossfade":1}"#).unwrap();
+        assert_eq!((o.speed, o.playback_speed), (Speed::Balanced, None));
+        // Missing everything: today's defaults. Pieces take optional speed/volume.
+        assert_eq!(serde_json::from_str::<ExportOptions>("{}").unwrap(), ExportOptions::default());
+        let pc: Piece = serde_json::from_str(r#"{"input":"a.mp4","start":1,"end":2,"speed":2,"volume":0}"#).unwrap();
+        assert_eq!((pc.speed, pc.volume), (Some(2.0), Some(0.0)));
+        assert_eq!(serde_json::from_str::<Piece>(r#"{"input":"a.mp4","start":1,"end":2}"#).unwrap().speed, None);
+        let back: ExportOptions = serde_json::from_str(&serde_json::to_string(&ExportOptions::default()).unwrap()).unwrap();
+        assert_eq!(back, ExportOptions::default());
     }
 }

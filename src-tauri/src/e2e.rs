@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use tokio::sync::watch;
 
 use crate::export::{self, ExportProgress, Outcome};
-use crate::plan::{self, Caps, ExportOptions, Format, Goal, Level, Pick};
+use crate::plan::{self, Caps, ExportOptions, Format, Goal, Level, Pick, Scope, Transition, TransitionStyle};
 use crate::probe::{self, Probe};
 use crate::proc::{self, RunError};
 use crate::tools::{self, Tools};
@@ -74,7 +74,7 @@ async fn setup() -> Option<(Tools, Caps, &'static Fixture)> {
     match tools::detect(None, &none).await {
         Ok(t) if t.has("libx264") => {
             let f = fixture(&t);
-            let caps = Caps { encoders: t.encoders.clone(), hw: vec![] };
+            let caps = Caps { encoders: t.encoders.clone(), hw: vec![], filters: t.filters.clone(), xfade: t.xfade.clone() };
             Some((t, caps, f))
         }
         _ => {
@@ -554,7 +554,7 @@ async fn join_setup() -> Option<(Tools, Caps, &'static JoinFixture)> {
 }
 
 fn piece(input: &Path, start: f64, end: f64) -> plan::Piece {
-    plan::Piece { input: input.to_path_buf(), start, end }
+    plan::Piece { input: input.to_path_buf(), start, end, speed: None, volume: None }
 }
 
 
@@ -762,6 +762,8 @@ async fn batch_of_files_under_a_size_goal_reports_the_unreadable_one_and_goes_on
             start: 0.0,
             end: r.as_ref().map_or(0.0, |x| x.duration),
             stem: plan::default_stem(p),
+            speed: None,
+            volume: None,
         })
         .collect();
     let (_tx, rx) = watch::channel(false);
@@ -793,7 +795,7 @@ async fn cancelling_a_batch_of_files_keeps_the_finished_ones_only() {
     let items: Vec<export::BatchItem> = paths
         .iter()
         .zip(&probes)
-        .map(|(p, r)| export::BatchItem { input: p, probe: Ok(r), start: 0.0, end: r.duration, stem: plan::default_stem(p) })
+        .map(|(p, r)| export::BatchItem { input: p, probe: Ok(r), start: 0.0, end: r.duration, stem: plan::default_stem(p), speed: None, volume: None })
         .collect();
     let out_dir = f.dir.join("files-cancel");
     let work = f.dir.join("work-files-cancel");
@@ -842,7 +844,7 @@ async fn crossfaded_reel_of_two_files_blends_and_is_shorter_by_the_overlaps() {
         let out_dir = f.dir.join(name);
         let work = f.dir.join(format!("work-{name}"));
         let mut o = opts(0.0, 0.0, goal, Format::Mp4H264);
-        o.crossfade = 1.0;
+        o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 1.0, scope: Scope::All });
         let plan = plan::build_join(&pieces, &probes.iter().collect::<Vec<_>>(), &o, &caps).unwrap();
         assert!((plan.length - 7.0).abs() < 1e-9);
         let (_tx, rx) = watch::channel(false);
@@ -891,9 +893,314 @@ async fn crossfade_is_refused_for_stream_copy_and_short_pieces() {
     let probes = vec![probe::probe(&t.ffprobe, &f.colors).await.unwrap(); 2];
     let refs: Vec<&Probe> = probes.iter().collect();
     let mut o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
-    o.crossfade = 0.5;
+    o.transition = Some(Transition { style: TransitionStyle::Crossfade, seconds: 0.5, scope: Scope::All });
     let pieces = [piece(&f.colors, 0.0, 3.0), piece(&f.colors, 5.0, 8.0)];
     assert!(plan::build_join(&pieces, &refs, &o, &caps).unwrap_err().contains("re-encoding"));
     o.goal = Goal::Quality { level: Level::Low };
     assert!(plan::build_join(&[piece(&f.colors, 0.0, 3.0), piece(&f.colors, 5.0, 5.8)], &refs, &o, &caps).unwrap_err().contains("Piece 2"));
+}
+
+// ---------- effects: speed, volume, transitions, picture effects ----------
+
+struct FxFixture {
+    /// 4 s, 640x360 @ 30 fps: a test pattern with a 330 Hz tone.
+    a: PathBuf,
+    /// 4 s, 640x360 @ 30 fps: RGB bars with a 550 Hz tone.
+    b: PathBuf,
+}
+
+fn fx_fixture(t: &Tools, dir: &Path) -> &'static FxFixture {
+    static F: OnceLock<FxFixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let f = FxFixture { a: dir.join("fx-a.mp4"), b: dir.join("fx-b.mp4") };
+        for (out, src, hz) in [(&f.a, "testsrc2=size=640x360:rate=30", 330), (&f.b, "rgbtestsrc=size=640x360:rate=30", 550)] {
+            ff(&t.ffmpeg, &["-f", "lavfi", "-i", src, "-f", "lavfi", "-i", &format!("sine=frequency={hz}:sample_rate=48000"), "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac"], out);
+        }
+        f
+    })
+}
+
+fn shots_dir() -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.shots/fx");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Average RGB of the region `crop` ("w:h:x:y", default the whole frame) of the frame at `t`.
+fn region_at(ffmpeg: &Path, file: &Path, t: f64, crop: &str) -> [u8; 3] {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", &t.to_string(), "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", &format!("crop={crop},scale=1:1:flags=area"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .unwrap();
+    assert!(out.stdout.len() >= 3, "no frame at {t} s in {}", file.display());
+    [out.stdout[0], out.stdout[1], out.stdout[2]]
+}
+
+fn whole_at(ffmpeg: &Path, file: &Path, t: f64) -> [u8; 3] {
+    region_at(ffmpeg, file, t, "iw:ih:0:0")
+}
+
+/// A 64x36 grey picture of the frame at `t`.
+fn small_at(ffmpeg: &Path, file: &Path, t: f64) -> Vec<u8> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", &t.to_string(), "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", "scale=64:36", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    out.stdout
+}
+
+fn mean_diff(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len().max(1) as f64
+}
+
+/// 8 frames from `from` to `to` as one sheet, for looking at.
+fn sheet(ffmpeg: &Path, file: &Path, from: f64, to: f64, out: &Path) {
+    let ok = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-y", "-ss", &from.to_string(), "-t", &(to - from).to_string(), "-i"])
+        .arg(file)
+        .args(["-vf", &format!("fps=8/{},scale=320:-2,tile=4x2", to - from), "-frames:v", "1"])
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+}
+
+fn rms(s: &[i16]) -> f64 {
+    (s.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+}
+
+fn tr(style: TransitionStyle, seconds: f64, scope: Scope) -> Option<Transition> {
+    Some(Transition { style, seconds, scope })
+}
+
+async fn fx_setup() -> Option<(Tools, Caps, &'static JoinFixture, &'static FxFixture)> {
+    let (t, caps, j) = join_setup().await?;
+    let fx = fx_fixture(&t, &j.dir);
+    Some((t, caps, j, fx))
+}
+
+async fn run_pieces(t: &Tools, caps: &Caps, dir: &Path, pieces: &[plan::Piece], o: &ExportOptions, name: &str) -> (Outcome, Probe) {
+    let mut probes = Vec::new();
+    for p in pieces {
+        probes.push(probe::probe(&t.ffprobe, &p.input).await.unwrap());
+    }
+    let work = dir.join(format!("work-{name}"));
+    let (_tx, rx) = watch::channel(false);
+    let out = export::run_join(&t.ffmpeg, caps, pieces, &probes, o, &dir.join(name), "fx", &work, rx, &mut |_| {}).await.unwrap();
+    let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+    (out, p)
+}
+
+#[tokio::test]
+async fn speed_changes_length_picture_and_sound_together() {
+    let Some((t, caps, f, _)) = fx_setup().await else { return };
+    for (speed, want) in [(0.5, 8.0), (2.0, 2.0), (0.25, 16.0), (3.0, 4.0 / 3.0)] {
+        let mut o = opts(0.0, 4.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+        o.playback_speed = Some(speed);
+        let (out, p, _) = export(&t, &caps, &f.colors, o, &format!("speed{speed}")).await.unwrap();
+        assert!((out.length - want).abs() < 1e-6, "{speed}: plan length {}", out.length);
+        assert!((p.duration - want).abs() < 0.15, "{speed}: file {} s, want {want}", p.duration);
+        let a = audio_samples(&t.ffmpeg, &out.output).len() as f64 / 8000.0;
+        assert!((a - want).abs() < 0.2, "{speed}: audio {a} s, want {want}");
+        assert!((p.video.unwrap().fps - 30.0).abs() < 0.5, "frame rate stays");
+    }
+    // A size goal is met at the output length; progress is measured against it.
+    let mut o = opts(0.0, 8.0, Goal::Size { mb: 0.3 }, Format::Mp4H264);
+    o.playback_speed = Some(2.0);
+    let (out, p, events) = export(&t, &caps, &f.colors, o, "speed-size").await.unwrap();
+    assert!(out.size <= 300_000, "{}", out.size);
+    assert!((p.duration - 4.0).abs() < 0.15);
+    assert!(events.iter().all(|e| e.percent <= 1.0));
+    // Not with stream copy.
+    let probe = probe::probe(&t.ffprobe, &f.colors).await.unwrap();
+    let mut o = opts(0.0, 4.0, Goal::Copy, Format::Mp4H264);
+    o.playback_speed = Some(2.0);
+    assert!(plan::build(&probe, &o, &caps).unwrap_err().contains("re-encoding"));
+}
+
+#[tokio::test]
+async fn volume_silences_one_piece_only() {
+    let Some((t, caps, f, _)) = fx_setup().await else { return };
+    let mut p1 = piece(&f.colors, 0.5, 3.5);
+    p1.volume = Some(0.0);
+    let p2 = piece(&f.colors, 4.5, 7.5);
+    let o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+    let (out, p) = run_pieces(&t, &caps, &f.dir, &[p1, p2], &o, "vol").await;
+    assert!((p.duration - 6.0).abs() < 0.2 && p.audio.len() == 1);
+    let s = audio_samples(&t.ffmpeg, &out.output);
+    let (first, second) = (rms(&s[8000..8000 * 2]), rms(&s[8000 * 4..8000 * 5]));
+    assert!(first < 5.0, "first piece should be silent: {first}");
+    assert!(second > 2000.0, "second piece should sound: {second}");
+    // Single export at half volume is about half as loud.
+    let loud = {
+        let (o, _, _) = export(&t, &caps, &f.colors, opts(0.0, 3.0, Goal::Quality { level: Level::Low }, Format::Mp4H264), "vol-1").await.unwrap();
+        rms(&audio_samples(&t.ffmpeg, &o.output))
+    };
+    let mut o = opts(0.0, 3.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+    o.volume = Some(0.5);
+    let (half, _, _) = export(&t, &caps, &f.colors, o, "vol-half").await.unwrap();
+    let ratio = rms(&audio_samples(&t.ffmpeg, &half.output)) / loud;
+    assert!((ratio - 0.5).abs() < 0.08, "ratio {ratio}");
+}
+
+const STYLES: [TransitionStyle; 6] = [
+    TransitionStyle::Crossfade,
+    TransitionStyle::Black,
+    TransitionStyle::Flash,
+    TransitionStyle::Whip,
+    TransitionStyle::Zoom,
+    TransitionStyle::Glitch,
+];
+
+#[tokio::test]
+async fn every_transition_renders_with_the_right_length_and_looks_the_part() {
+    let Some((t, caps, f, fx)) = fx_setup().await else { return };
+    let shots = shots_dir();
+    let d = 0.6;
+    for style in STYLES {
+        let overlap = style.name() != "glitch";
+        let want = if overlap { 6.0 - d } else { 6.0 };
+        // Flat colours for measuring: red then blue, one file, scope all.
+        let o = ExportOptions { transition: tr(style, d, Scope::All), ..opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264) };
+        let flat = [piece(&f.colors, 0.5, 3.5), piece(&f.colors, 8.5, 11.5)];
+        let (out, p) = run_pieces(&t, &caps, &f.dir, &flat, &o, &format!("tr-{}", style.name())).await;
+        assert!((p.duration - want).abs() < 0.2, "{}: {} s, want {want}", style.name(), p.duration);
+        let a = audio_samples(&t.ffmpeg, &out.output).len() as f64 / 8000.0;
+        assert!((a - want).abs() < 0.25, "{}: audio {a} s, want {want}", style.name());
+        let start = if overlap { 3.0 - d } else { 3.0 - d / 2.0 };
+        let end = if overlap { 3.0 } else { 3.0 + d / 2.0 };
+        assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, start - 0.15)), 0, "{}: before is the first clip", style.name());
+        assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, end + 0.15)), 2, "{}: after is the second clip", style.name());
+        let mid = whole_at(&t.ffmpeg, &out.output, (start + end) / 2.0);
+        match style {
+            TransitionStyle::Flash => assert!(mid.iter().all(|c| *c > 215), "flash middle should be white: {mid:?}"),
+            TransitionStyle::Black => assert!(mid.iter().all(|c| *c < 40), "black middle should be dark: {mid:?}"),
+            TransitionStyle::Whip | TransitionStyle::Zoom => {
+                assert!(mid[0] > 60 && mid[2] > 60, "{}: middle shows both clips: {mid:?}", style.name());
+            }
+            _ => {}
+        }
+        // Real pictures, for looking at: the pair of test patterns.
+        let o = ExportOptions { transition: tr(style, d, Scope::All), ..opts(0.0, 0.0, Goal::Quality { level: Level::High }, Format::Mp4H264) };
+        let pic = [piece(&fx.a, 0.0, 3.0), piece(&fx.b, 0.0, 3.0)];
+        let (real, _) = run_pieces(&t, &caps, &f.dir, &pic, &o, &format!("pic-{}", style.name())).await;
+        sheet(&t.ffmpeg, &real.output, start - 0.1, end + 0.1, &shots.join(format!("{}.png", style.name())));
+        if style == TransitionStyle::Glitch {
+            // Against a plain cut of the same pieces, the frames at the cut are disturbed and the rest is not.
+            let cut = ExportOptions { transition: None, ..o.clone() };
+            let (plain, _) = run_pieces(&t, &caps, &f.dir, &pic, &cut, "pic-cut").await;
+            let at_cut = mean_diff(&small_at(&t.ffmpeg, &real.output, 3.0), &small_at(&t.ffmpeg, &plain.output, 3.0));
+            let away = mean_diff(&small_at(&t.ffmpeg, &real.output, 1.5), &small_at(&t.ffmpeg, &plain.output, 1.5));
+            assert!(at_cut > 6.0 && away < 3.0, "glitch disturbs the cut only: {at_cut} vs {away}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn scope_videos_leaves_same_file_boundaries_as_hard_cuts() {
+    let Some((t, caps, f, _)) = fx_setup().await else { return };
+    let o = ExportOptions { transition: tr(TransitionStyle::Flash, 1.0, Scope::Videos), ..opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264) };
+    // Same file twice: red then blue with no overlap; then a second file: one overlap.
+    let pieces = [piece(&f.colors, 0.5, 3.5), piece(&f.colors, 8.5, 11.5), piece(&f.yellow, 0.0, 3.0)];
+    let (out, p) = run_pieces(&t, &caps, &f.dir, &pieces, &o, "scope").await;
+    assert!((p.duration - 8.0).abs() < 0.25, "{}", p.duration);
+    assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, 2.9)), 0);
+    assert_eq!(hue(whole_at(&t.ffmpeg, &out.output, 3.1)), 2, "hard cut: no flash after 3 s");
+    let flash = whole_at(&t.ffmpeg, &out.output, 5.5);
+    assert!(flash.iter().all(|c| *c > 200), "flash into the other file: {flash:?}");
+    // All: every boundary overlaps.
+    let all = ExportOptions { transition: tr(TransitionStyle::Flash, 1.0, Scope::All), ..o.clone() };
+    assert!((plan::build_join(&pieces, &[&probe::probe(&t.ffprobe, &f.colors).await.unwrap(), &probe::probe(&t.ffprobe, &f.colors).await.unwrap(), &probe::probe(&t.ffprobe, &f.yellow).await.unwrap()], &all, &caps).unwrap().length - 7.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn fades_bars_and_pop_change_the_picture_where_they_should() {
+    let Some((t, caps, f, _)) = fx_setup().await else { return };
+    let mut o = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    o.effects = plan::Effects { fade_in: 1.0, fade_out: 1.0, bars: true, ..plan::Effects::default() };
+    let (out, p, _) = export(&t, &caps, &f.colors, o, "fx-fades").await.unwrap();
+    assert!((p.duration - 4.0).abs() < 0.15);
+    let first = whole_at(&t.ffmpeg, &out.output, 0.0);
+    let last = whole_at(&t.ffmpeg, &out.output, p.duration - 0.06);
+    assert!(first.iter().all(|c| *c < 40) && last.iter().all(|c| *c < 60), "{first:?} {last:?}");
+    // Bars: the top and bottom rows are black, the centre is the picture.
+    let mid = 2.0;
+    assert!(region_at(&t.ffmpeg, &out.output, mid, "640:30:0:0").iter().all(|c| *c < 30), "top bar");
+    assert!(region_at(&t.ffmpeg, &out.output, mid, "640:30:0:330").iter().all(|c| *c < 30), "bottom bar");
+    assert_eq!(hue(region_at(&t.ffmpeg, &out.output, mid, "64:64:288:148")), 0, "centre still red");
+    // Sound fades too: quiet at the very start, loud in the middle.
+    let s = audio_samples(&t.ffmpeg, &out.output);
+    assert!(rms(&s[..400]) < rms(&s[8000..16000]) / 4.0, "audio fades in");
+    assert!(rms(&s[s.len() - 400..]) < rms(&s[8000..16000]) / 4.0, "audio fades out");
+    // Pop: a muted colour gets stronger.
+    let plain = opts(1.0, 3.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    let mut pop = plain.clone();
+    pop.effects.pop = true;
+    let (a, _, _) = export(&t, &caps, &f.dir.join("fx-b.mp4"), plain, "fx-plain").await.unwrap();
+    let (b, _, _) = export(&t, &caps, &f.dir.join("fx-b.mp4"), pop, "fx-pop").await.unwrap();
+    let sat = |c: [u8; 3]| *c.iter().max().unwrap() as i32 - *c.iter().min().unwrap() as i32;
+    assert!(sat(whole_at(&t.ffmpeg, &b.output, 1.0)) > sat(whole_at(&t.ffmpeg, &a.output, 1.0)), "pop adds saturation");
+}
+
+#[tokio::test]
+async fn vertical_crop_and_blur_make_a_9_16_picture() {
+    let Some((t, caps, f, fx)) = fx_setup().await else { return };
+    let shots = shots_dir();
+    for mode in [plan::Vertical::Crop, plan::Vertical::Blur] {
+        let mut o = opts(0.5, 3.5, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects.vertical = mode;
+        let (out, p, _) = export(&t, &caps, &f.colors, o, &format!("vert-{mode:?}")).await.unwrap();
+        let v = p.video.unwrap();
+        assert!(v.width % 2 == 0 && v.height % 2 == 0, "{mode:?}");
+        assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.01, "{mode:?}: {}x{}", v.width, v.height);
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 1.0, false)), 0, "{mode:?}: centre is the picture");
+        if mode == plan::Vertical::Blur {
+            assert_eq!(hue(region_at(&t.ffmpeg, &out.output, 1.0, "64:64:0:0")), 0, "blur fills the top with the picture, not black");
+        }
+        // A detailed picture, for looking at; the resolution choice is the short side.
+        let mut o = opts(0.5, 2.5, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects.vertical = mode;
+        o.resolution = Pick::Value(180);
+        let (real, p, _) = export(&t, &caps, &fx.a, o, &format!("vert-pic-{mode:?}")).await.unwrap();
+        let v = p.video.unwrap();
+        assert_eq!(v.width, 180, "short side is 180");
+        let out = shots.join(format!("vertical-{}.png", format!("{mode:?}").to_lowercase()));
+        let _ = std::process::Command::new(&t.ffmpeg).args(["-v", "error", "-y", "-ss", "1", "-i"]).arg(&real.output).args(["-frames:v", "1"]).arg(&out).status();
+    }
+    // GIF takes the cheap ones.
+    let mut o = opts(0.0, 2.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+    o.effects = plan::Effects { fade_in: 0.5, bars: true, ..plan::Effects::default() };
+    export(&t, &caps, &f.colors, o, "gif-fx").await.unwrap();
+    let mut o = opts(0.0, 2.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+    o.effects.vertical = plan::Vertical::Crop;
+    let (_, p, _) = export(&t, &caps, &f.colors, o, "gif-vert").await.unwrap();
+    let v = p.video.unwrap();
+    assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.02, "{}x{}", v.width, v.height);
+}
+
+#[tokio::test]
+async fn size_goal_holds_with_speed_transition_and_effects() {
+    let Some((t, caps, f, fx)) = fx_setup().await else { return };
+    let mut a = piece(&fx.a, 0.0, 4.0);
+    a.speed = Some(2.0);
+    let b = piece(&fx.b, 0.0, 4.0);
+    let mut c = piece(&f.colors, 0.0, 4.0);
+    c.speed = Some(0.5);
+    c.volume = Some(1.5);
+    for style in [TransitionStyle::Flash, TransitionStyle::Whip, TransitionStyle::Glitch] {
+        let mut o = opts(0.0, 0.0, Goal::Size { mb: 0.5 }, Format::Mp4H264);
+        o.transition = tr(style, 0.5, Scope::All);
+        o.effects = plan::Effects { fade_in: 0.5, fade_out: 0.5, pop: true, sharpen: true, vertical: plan::Vertical::Blur, ..plan::Effects::default() };
+        let (out, p) = run_pieces(&t, &caps, &f.dir, &[a.clone(), b.clone(), c.clone()], &o, &format!("big-{}", style.name())).await;
+        let overlap = if style == TransitionStyle::Glitch { 0.0 } else { 1.0 };
+        let want = 2.0 + 4.0 + 8.0 - overlap;
+        assert!(out.size <= 500_000, "{}: {} bytes", style.name(), out.size);
+        assert!((p.duration - want).abs() < 0.3, "{}: {} s, want {want}", style.name(), p.duration);
+        let v = p.video.unwrap();
+        assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.01);
+    }
 }

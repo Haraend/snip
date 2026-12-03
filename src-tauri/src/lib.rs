@@ -218,6 +218,10 @@ struct ToolsStatus {
     /// A download exists for this platform.
     can_download: bool,
     download_source: Option<&'static str>,
+    /// Transition styles (`cut` is always possible) this ffmpeg build cannot make.
+    unavailable_transitions: Vec<String>,
+    /// `Effects` field names this ffmpeg build cannot do.
+    unavailable_effects: Vec<String>,
 }
 
 #[tauri::command]
@@ -235,11 +239,15 @@ async fn tools_status(state: State<'_, AppState>) -> Res<ToolsStatus> {
         formats: vec![],
         can_download: row.is_some(),
         download_source: row.map(|r| r.source),
+        unavailable_transitions: vec![],
+        unavailable_effects: vec![],
     };
     match tools::detect(custom.as_deref().map(Path::new), &managed).await {
         Ok(t) => {
             let hw = tools::working_hw_encoders(&t).await;
-            let caps = Caps { encoders: t.encoders.clone(), hw: hw.clone() };
+            let caps = Caps { encoders: t.encoders.clone(), hw: hw.clone(), filters: t.filters.clone(), xfade: t.xfade.clone() };
+            status.unavailable_transitions = plan::unavailable_transitions(&caps);
+            status.unavailable_effects = plan::unavailable_effects(&caps);
             status.formats = plan::ALL_FORMATS.iter().map(|f| FormatInfo { format: *f, unavailable: plan::format_unavailable(*f, &caps) }).collect();
             status.ok = true;
             status.version = Some(t.version.clone());
@@ -651,6 +659,10 @@ async fn plan_export(state: State<'_, AppState>, path: String, options: ExportOp
 struct Span {
     start: f64,
     end: f64,
+    #[serde(default)]
+    speed: Option<f64>,
+    #[serde(default)]
+    volume: Option<f64>,
 }
 
 /// What one output per range of `path` would do: one preview per range.
@@ -660,7 +672,7 @@ async fn plan_segments(state: State<'_, AppState>, path: String, ranges: Vec<Spa
     let caps = lock(&state.caps).clone();
     Ok(ranges
         .iter()
-        .map(|r| preview_of(plan::build(&probe, &ExportOptions { start: r.start, end: r.end, ..options.clone() }, &caps), Path::new(&path)))
+        .map(|r| preview_of(plan::build(&probe, &ExportOptions { start: r.start, end: r.end, playback_speed: r.speed, volume: r.volume, ..options.clone() }, &caps), Path::new(&path)))
         .collect())
 }
 
@@ -750,7 +762,7 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
         Job::Each { probe, ranges, .. } => {
             let mut ext = "mp4";
             for (i, r) in ranges.iter().enumerate() {
-                let o = ExportOptions { start: r.start, end: r.end, ..options.clone() };
+                let o = ExportOptions { start: r.start, end: r.end, playback_speed: r.speed, volume: r.volume, ..options.clone() };
                 ext = plan::build(probe, &o, &caps).map_err(|e| format!("File {}: {e}", i + 1))?.ext;
             }
             ext
@@ -791,8 +803,8 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
                 Err(e) => (vec![], Some((0, e)), 1),
             },
             Job::Each { path, probe, ranges } => {
-                let list: Vec<(f64, f64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
-                let r = export::run_batch(&t.ffmpeg, &caps, path, probe, &options, &list, &out_dir, &stem, &work, rx, &mut on).await;
+                let list: Vec<export::Segment> = ranges.iter().map(|r| export::Segment { start: r.start, end: r.end, speed: r.speed, volume: r.volume }).collect();
+                let r = export::run_segments(&t.ffmpeg, &caps, path, probe, &options, &list, &out_dir, &stem, &work, rx, &mut on).await;
                 (r.outcomes, r.stopped, list.len())
             }
             Job::Files { files } => {
@@ -804,6 +816,8 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
                         start: 0.0,
                         end: probe.as_ref().map_or(0.0, |p| p.duration),
                         stem: plan::sanitize_stem(&plan::default_stem(path), ext),
+                        speed: None,
+                        volume: None,
                     })
                     .collect();
                 let r = export::run_items(&t.ffmpeg, &caps, &items, &options, &out_dir, &work, true, rx, &mut on).await;
@@ -857,7 +871,9 @@ fn missing_files(paths: Vec<String>) -> Vec<String> {
 
 /// One output per range of `path`, named `<name>-1`, `<name>-2`, …
 #[tauri::command]
-async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, options: ExportOptions, name: String) -> Res<String> {
+async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, mut options: ExportOptions, name: String) -> Res<String> {
+    // Speed and volume belong to each range here.
+    (options.playback_speed, options.volume) = (None, None);
     let probe = probe_for(&state, Path::new(&path)).await?;
     launch(app, &state, Job::Each { path: PathBuf::from(path), probe, ranges }, options, name).await
 }

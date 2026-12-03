@@ -176,6 +176,9 @@ pub struct BatchItem<'a> {
     pub start: f64,
     pub end: f64,
     pub stem: String,
+    /// This item's own speed and volume; `None` takes the job's.
+    pub speed: Option<f64>,
+    pub volume: Option<f64>,
 }
 
 /// One output per item, one after another, as a single job. Each file meets the size goal on its
@@ -202,7 +205,7 @@ pub async fn run_items(
         let r = match &item.probe {
             Err(e) => Err(RunError::msg(e.clone())),
             Ok(probe) => {
-                let o = ExportOptions { start: item.start, end: item.end, ..opts.clone() };
+                let o = ExportOptions { start: item.start, end: item.end, playback_speed: item.speed.or(opts.playback_speed), volume: item.volume.or(opts.volume), ..opts.clone() };
                 let mut tag = |mut p: ExportProgress| {
                     (p.item, p.items) = (i + 1, count);
                     on(p);
@@ -223,7 +226,17 @@ pub async fn run_items(
     BatchResult { outcomes, stopped, failed }
 }
 
+/// A range of one file with its own speed and volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+    pub speed: Option<f64>,
+    pub volume: Option<f64>,
+}
+
 /// One output per range of `input` (`<stem>-1`, `<stem>-2`, …); the first failure stops the job.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_batch(
     ffmpeg: &Path,
@@ -238,7 +251,30 @@ pub async fn run_batch(
     cancel: watch::Receiver<bool>,
     on: &mut (dyn FnMut(ExportProgress) + Send),
 ) -> BatchResult {
-    let items: Vec<BatchItem> = ranges.iter().enumerate().map(|(i, (start, end))| BatchItem { input, probe: Ok(probe), start: *start, end: *end, stem: numbered_stem(stem, i + 1) }).collect();
+    let segments: Vec<Segment> = ranges.iter().map(|(start, end)| Segment { start: *start, end: *end, speed: None, volume: None }).collect();
+    run_segments(ffmpeg, caps, input, probe, opts, &segments, out_dir, stem, work, cancel, on).await
+}
+
+/// Like `run_batch`, each range with its own speed and volume.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_segments(
+    ffmpeg: &Path,
+    caps: &Caps,
+    input: &Path,
+    probe: &Probe,
+    opts: &ExportOptions,
+    ranges: &[Segment],
+    out_dir: &Path,
+    stem: &str,
+    work: &Path,
+    cancel: watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> BatchResult {
+    let items: Vec<BatchItem> = ranges
+        .iter()
+        .enumerate()
+        .map(|(i, r)| BatchItem { input, probe: Ok(probe), start: r.start, end: r.end, stem: numbered_stem(stem, i + 1), speed: r.speed, volume: r.volume })
+        .collect();
     run_items(ffmpeg, caps, &items, opts, out_dir, work, false, cancel, on).await
 }
 
