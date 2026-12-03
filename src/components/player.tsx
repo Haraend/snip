@@ -40,6 +40,10 @@ export interface PlayerHandle {
   /** Save the frame at the playhead as a PNG in the export folder. */
   grabFrame(): void;
   seekTo(seconds: number): void;
+  /** Source time of the playhead. */
+  position(): number;
+  /** Let go of the file (so it can be renamed or moved); the next open loads it again. */
+  release(): void;
   /** Move the active segment by one second, or one frame with `fine`. */
   moveSegment(dir: -1 | 1, fine: boolean): void;
   focusLength(): void;
@@ -258,6 +262,14 @@ export function Player({
         );
       },
       seekTo: seek,
+      position: now,
+      release: () => {
+        const v = video.current;
+        if (!v) return;
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+      },
       moveSegment: (dir, fine) => {
         if (duration <= 0) return;
         const cur = segRef.current;

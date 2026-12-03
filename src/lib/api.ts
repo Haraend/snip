@@ -300,6 +300,13 @@ export interface FileFailure {
   message: string;
 }
 
+/** What a move did: the files that moved, names taken in the folder (those files stay), and failures. */
+export interface MoveReport {
+  moved: { from: string; to: string }[];
+  conflicts: string[];
+  failed: { path: string; error: string }[];
+}
+
 export interface SavedFrame {
   name: string;
   path: string;
@@ -367,4 +374,6 @@ export const api = {
   openPath: (path: string) => invoke<void>("open_path", { path }),
   trashFile: (path: string) => invoke<void>("trash_file", { path }),
   ensureDir: (path: string) => invoke<void>("ensure_dir", { path }),
+  renameFile: (path: string, name: string) => invoke<string>("rename_file", { path, name }),
+  moveFiles: (paths: string[], dir: string) => invoke<MoveReport>("move_files", { paths, dir }),
 };

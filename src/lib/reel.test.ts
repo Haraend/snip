@@ -151,3 +151,13 @@ test("a backend 'Piece N' message names the video and segment", () => {
   assert.equal(R.explainPiece("Piece 9 is bad", p), "Piece 9 is bad");
   assert.equal(R.explainPiece("Transitions need re-encoding", p), "Transitions need re-encoding");
 });
+
+test("adding several skips the videos already there and leaves the selection", () => {
+  const r = R.select(abc(), 0);
+  const out = R.addMissing(r, [video("b"), video("d"), video("e"), video("d")]);
+  assert.equal(names(out), "a,b,c,d,e");
+  assert.equal(out.selected, 0);
+  assert.equal(new Set(out.list.map((p) => p.id)).size, 5);
+  assert.equal(R.addMissing(r, [video("a"), video("c")]), r);
+  assert.equal(names(R.addMissing(R.empty(), [video("x")])), "x");
+});

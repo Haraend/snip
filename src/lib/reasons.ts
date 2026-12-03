@@ -74,3 +74,15 @@ export function audioReasons(o: { gif: boolean; sourceTracks: number; ticked: nu
 export function frameWhy(o: { copy: boolean; format: Format; aspect: string | null; fill: "crop" | "blur" }): string | null {
   return pictureWhy(o.copy, o.format) ?? (o.aspect == null ? NO_ASPECT : o.fill === "blur" ? "Not available with Blur fill" : null);
 }
+
+/** Adding clips to the export queue needs ffmpeg. */
+export const queueWhy = (ready: boolean): string | null => (ready ? null : "ffmpeg isn't ready");
+
+/** Moving clips to the trash is only offered for the export folder. */
+export const trashWhy = (canTrash: boolean): string | null => (canTrash ? null : "Only in Exports");
+
+/** Adding clips to the reel: none left to add when each is in it already. */
+export const reelAddWhy = (inReel: number, total: number): string | null => (total > 0 && inReel === total ? (total === 1 ? "Already in the reel" : "All already in the reel") : null);
+
+/** Moving clips into a folder they are all in already. */
+export const MOVE_HERE = "Already in this folder";

@@ -1,9 +1,10 @@
-import { ChevronRight, Clipboard, Film, Folder, FolderOpen, MoreHorizontal, Trash2 } from "lucide-react";
+import { ChevronRight, Film, Folder, FolderOpen, MoreHorizontal } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Spinner } from "@/components/ui/misc";
-import { api, type ClipEntry, errorText, fileUrl, type FolderEntry } from "@/lib/api";
+import { type ClipEntry, fileUrl, type FolderEntry } from "@/lib/api";
+import { renamed, splitName } from "@/lib/names";
 import { formatAgo, formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -53,6 +54,66 @@ export function NoteRow({ top, depth, text }: { top: number; depth: number; text
   );
 }
 
+/** The name as a field: the stem is selected, the extension stays. Enter and blur commit, Esc cancels. */
+function NameEdit({ name, onCommit, onCancel }: { name: string; onCommit: (name: string) => Promise<void>; onCancel: () => void }) {
+  const { stem, ext } = splitName(name);
+  const [value, setValue] = useState(stem);
+  const input = useRef<HTMLInputElement>(null);
+  const done = useRef(false);
+  const check = renamed(name, value);
+  const problem = value !== stem && "problem" in check ? check.problem : null;
+  useEffect(() => {
+    // After the menu that started this has let go of focus.
+    const f = requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.select();
+    });
+    return () => cancelAnimationFrame(f);
+  }, []);
+  const commit = (keepOpen: boolean) => {
+    if (done.current) return;
+    if (value === stem) return void ((done.current = true), onCancel());
+    if ("problem" in check) {
+      toast.error(check.problem);
+      if (!keepOpen) {
+        done.current = true;
+        onCancel();
+      }
+      return;
+    }
+    done.current = true;
+    void onCommit(check.name);
+  };
+  return (
+    <span className="flex min-w-0 items-center" onClick={(ev) => ev.stopPropagation()}>
+      <input
+        ref={input}
+        value={value}
+        spellCheck={false}
+        autoComplete="off"
+        aria-label="Name"
+        aria-invalid={!!problem}
+        title={problem ?? undefined}
+        className={cn("h-6 min-w-0 flex-1 rounded-sm border bg-raised px-1 text-sm text-fg focus:outline-none", problem ? "border-danger" : "border-accent")}
+        onChange={(ev) => setValue(ev.target.value)}
+        onBlur={() => commit(false)}
+        onKeyDown={(ev) => {
+          ev.stopPropagation();
+          if (ev.key === "Enter") {
+            ev.preventDefault();
+            commit(true);
+          } else if (ev.key === "Escape") {
+            ev.preventDefault();
+            done.current = true;
+            onCancel();
+          }
+        }}
+      />
+      {ext && <span className="shrink-0 pl-0.5 text-sm text-fg-faint">{ext}</span>}
+    </span>
+  );
+}
+
 export function ClipRow({
   entry: e,
   top,
@@ -61,9 +122,11 @@ export function ClipRow({
   selected,
   cursor,
   useCreated,
-  canTrash,
+  editing,
   onOpen,
-  onRemoved,
+  onMenu,
+  onRename,
+  onEditEnd,
 }: {
   entry: ClipEntry;
   top: number;
@@ -72,18 +135,16 @@ export function ClipRow({
   selected: boolean;
   cursor: boolean;
   useCreated: boolean;
-  canTrash: boolean;
+  editing: boolean;
   onOpen: (e: ClipEntry, ev: React.MouseEvent) => void;
-  onRemoved: (path: string) => void;
+  /** The menu for this clip, opened at a point or under the three dots. */
+  onMenu: (e: ClipEntry, at: { x: number; y: number; align: "start" | "end" }) => void;
+  onRename: (e: ClipEntry, name: string) => Promise<void>;
+  onEditEnd: () => void;
 }) {
   const meta = e.meta;
   const length = meta && meta.duration > 0 ? formatTime(meta.duration, 0) : null;
   const details = e.folder ? [e.folder, length].filter(Boolean).join(" · ") : [length, formatMB(e.size), formatAgo(useCreated ? e.created : e.modified)].filter(Boolean).join(" · ");
-  const act = (f: () => Promise<void>, ok?: string) => () => {
-    f()
-      .then(() => ok && toast.success(ok))
-      .catch((err) => toast.error(errorText(err)));
-  };
   return (
     <div
       role="treeitem"
@@ -97,6 +158,10 @@ export function ClipRow({
       )}
       style={{ top, paddingLeft: pad(depth) }}
       onClick={(ev) => onOpen(e, ev)}
+      onContextMenu={(ev) => {
+        ev.preventDefault();
+        onMenu(e, { x: ev.clientX, y: ev.clientY, align: "start" });
+      }}
       title={e.path}
     >
       {selected && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
@@ -108,41 +173,22 @@ export function ClipRow({
         ) : null}
       </div>
       <div className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-sm text-fg">{e.name}</span>
+        {editing ? <NameEdit name={e.name} onCommit={(name) => onRename(e, name)} onCancel={onEditEnd} /> : <span className="truncate text-sm text-fg">{e.name}</span>}
         <span className="truncate text-2xs text-fg-faint tabular">{meta?.error ? "Unreadable" : details}</span>
       </div>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="More"
-            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
-            onClick={(ev) => ev.stopPropagation()}
-          >
-            <MoreHorizontal />
-          </Button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" onClick={(ev) => ev.stopPropagation()}>
-          <DropdownMenuItem onSelect={act(() => api.copyFile(e.path), "Copied to the clipboard")}>
-            <Clipboard />
-            Copy file
-          </DropdownMenuItem>
-          <DropdownMenuItem onSelect={act(() => api.reveal(e.path))}>
-            <FolderOpen />
-            Show in folder
-          </DropdownMenuItem>
-          {canTrash && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem danger onSelect={act(() => api.trashFile(e.path).then(() => onRemoved(e.path)), "Moved to the trash")}>
-                <Trash2 />
-                Move to trash
-              </DropdownMenuItem>
-            </>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label="More"
+        className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+        onClick={(ev) => {
+          ev.stopPropagation();
+          const r = ev.currentTarget.getBoundingClientRect();
+          onMenu(e, { x: r.right, y: r.bottom, align: "end" });
+        }}
+      >
+        <MoreHorizontal />
+      </Button>
     </div>
   );
 }

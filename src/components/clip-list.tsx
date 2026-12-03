@@ -1,7 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
-import { ArrowDown, ArrowUp, ChevronDown, Film, FolderOpen, PanelLeftClose, RefreshCw, Search } from "lucide-react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { ArrowDown, ArrowUp, ChevronDown, Film, FolderOpen, MoreHorizontal, PanelLeftClose, RefreshCw, Search } from "lucide-react";
 import { type Ref, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { ClipMenu, type MenuAt, TrashDialog } from "@/components/clip-menu";
 import { ClipRow, FolderRow, NoteRow } from "@/components/clip-rows";
 import { EmptyState } from "@/components/shell";
 import { Button } from "@/components/ui/button";
@@ -10,9 +12,13 @@ import { InputGroup } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/misc";
 import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
-import { api, type ClipEntry, type ClipSort, errorText, type ExportSettings, type Listing, type PlanPreview, type Settings, type SortKey, type ToolsStatus } from "@/lib/api";
+import { api, type ClipEntry, type ClipSort, errorText, type ExportSettings, type FolderEntry, type Listing, type MoveReport, type PlanPreview, type Settings, type SortKey, type ToolsStatus } from "@/lib/api";
+import { clipMenu, destinations, type ItemId, moveResult } from "@/lib/clip-menu";
 import { firstRowAt, flatten, resortByLength, type Row, rowHeight, type TreeNode } from "@/lib/clip-tree";
 import { filesOptions } from "@/lib/export-prefs";
+import { followEntry } from "@/lib/follow";
+import { fileName, parentOf } from "@/lib/names";
+import { trashWhy } from "@/lib/reasons";
 import * as sel from "@/lib/selection";
 import { formatMB } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -49,6 +55,9 @@ export function ClipList({
   settings,
   activePath,
   canTrash,
+  ready,
+  places,
+  inReel,
   className,
   hidden,
   selection,
@@ -57,6 +66,9 @@ export function ClipList({
   gpu,
   onSelection,
   onExportFiles,
+  onAddToReel,
+  onRename,
+  onMove,
   onOpen,
   onCollapse,
 }: {
@@ -68,6 +80,11 @@ export function ClipList({
   settings: Settings | null;
   activePath: string | null;
   canTrash: boolean;
+  /** ffmpeg is found. */
+  ready: boolean;
+  /** Pinned folders and the export folder: where clips can be moved to. */
+  places: string[];
+  inReel: (path: string) => boolean;
   className?: string;
   hidden: boolean;
   selection: sel.Selection;
@@ -76,6 +93,12 @@ export function ClipList({
   gpu: boolean;
   onSelection: (s: sel.Selection) => void;
   onExportFiles: (paths: string[]) => void;
+  /** Each clip as a whole video at the end of the reel; those in it already are skipped. */
+  onAddToReel: (clips: ClipEntry[]) => void;
+  /** Renames on disk and makes everything that refers to the clip follow; resolves to the new path. */
+  onRename: (path: string, name: string) => Promise<string>;
+  /** Moves on disk and makes everything that refers to the clips follow. */
+  onMove: (paths: string[], dir: string) => Promise<MoveReport>;
   onOpen: (e: ClipEntry) => void;
   onCollapse: () => void;
 }) {
@@ -106,6 +129,11 @@ export function ClipList({
   const filterInput = useRef<HTMLInputElement>(null);
   const [sortOpen, setSortOpen] = useState(false);
   const [plans, setPlans] = useState<PlanPreview[] | null>(null);
+  const [menu, setMenu] = useState<MenuAt | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ClipEntry[] | null>(null);
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
 
   const setExpanded = (s: ReadonlySet<string>) => {
     expandedRef.current = s;
@@ -306,9 +334,127 @@ export function ClipList({
     persist(expandedRef.current, s);
   };
 
-  const removeClip = (path: string) => {
-    setNodes((n) => Object.fromEntries(Object.entries(n).map(([k, v]) => [k, { ...v, clips: v.clips.filter((c) => c.path !== path) }])));
-    setResults((r) => r && r.filter((c) => c.path !== path));
+  const removeClips = (gone: string[]) => {
+    const keep = (c: ClipEntry) => !gone.includes(c.path);
+    const left = new Map<string, number>();
+    for (const p of gone) left.set(parentOf(p), (left.get(parentOf(p)) ?? 0) + 1);
+    const count = (f: FolderEntry): FolderEntry => (f.clips !== null && left.has(f.path) ? { ...f, clips: Math.max(0, f.clips - (left.get(f.path) ?? 0)) } : f);
+    setNodes((n) => Object.fromEntries(Object.entries(n).map(([k, v]) => [k, { ...v, folders: v.folders.map(count), clips: v.clips.filter(keep) }])));
+    setResults((r) => r && r.filter(keep));
+  };
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const fail = (e: unknown) => toast.error(errorText(e));
+
+  // ---------- clip menu and its actions ----------
+
+  const known = useMemo(() => {
+    const m = new Map<string, ClipEntry>();
+    for (const n of Object.values(nodes)) for (const c of n.clips) m.set(c.path, c);
+    for (const c of results ?? []) m.set(c.path, c);
+    return m;
+  }, [nodes, results]);
+  const selectedClips = () => [...selection.items].map(([path, size]) => known.get(path) ?? { path, name: fileName(path), size, modified: 0, created: 0, folder: null, meta: null, thumb: null });
+  /** The clips an action on `e` applies to: the whole selection when `e` is one of several selected, else `e` alone. */
+  const targetsFor = (e: ClipEntry) => (picked > 1 && selection.items.has(e.path) ? selectedClips() : [e]);
+  const model = menu ? clipMenu(menu.targets, { canTrash, ready, inReel }) : null;
+  const choices = useMemo(() => destinations(places, nodes), [places, nodes]);
+
+  const endEdit = () => {
+    setEditing(null);
+    requestAnimationFrame(() => scroller.current?.focus());
+  };
+
+  const renameClip = async (e: ClipEntry, name: string) => {
+    try {
+      const to = await onRename(e.path, name);
+      const moved = new Map([[e.path, to]]);
+      const patch = (clips: ClipEntry[]) => clips.map((c) => followEntry(c, moved));
+      setNodes((n) => Object.fromEntries(Object.entries(n).map(([k, v]) => [k, { ...v, clips: patch(v.clips) }])));
+      setResults((r) => r && patch(r));
+      setCursor(to);
+    } catch (err) {
+      fail(err);
+    }
+    endEdit();
+  };
+
+  const trash = async (clips: ClipEntry[]) => {
+    if (!canTrash) return void toast(trashWhy(false));
+    const gone: string[] = [];
+    for (const c of clips) {
+      try {
+        await api.trashFile(c.path);
+        gone.push(c.path);
+      } catch (err) {
+        fail(err);
+        break;
+      }
+    }
+    removeClips(gone);
+    onSelection(sel.without(selectionRef.current, gone));
+    if (gone.length > 0) toast.success(gone.length > 1 ? `Moved ${gone.length} clips to the trash` : "Moved to the trash");
+  };
+
+  const moveClips = async (clips: ClipEntry[], to: string | null) => {
+    const dest = to ?? (await open({ directory: true, title: "Move to folder" }));
+    if (typeof dest !== "string") return;
+    try {
+      const r = await onMove(clips.map((c) => c.path), dest);
+      removeClips(r.moved.map((m) => m.from));
+      // The folder the clips went to, when the list shows it, reads again.
+      if (r.moved.length > 0 && nodesRef.current[dest]) setTick((t) => t + 1);
+      const res = moveResult(r.moved.length, r.conflicts.length, r.failed.length, fileName(dest));
+      if (res.ok) toast.success(res.text);
+      else toast.warning(res.text, { description: r.failed[0]?.error });
+    } catch (err) {
+      fail(err);
+    }
+  };
+
+  const act = (id: ItemId, clips: ClipEntry[]) => {
+    const paths = clips.map((c) => c.path);
+    switch (id) {
+      case "open":
+        onOpen(clips[0]);
+        break;
+      case "player":
+        void api.openPath(paths[0]).catch(fail);
+        break;
+      case "reel":
+        onAddToReel(clips);
+        break;
+      case "queue":
+        onExportFiles(paths);
+        break;
+      case "rename":
+        setCursor(paths[0]);
+        setEditing(paths[0]);
+        break;
+      case "copyFile":
+        api.copyFiles(paths).then(() => toast.success(paths.length > 1 ? "Copied files to clipboard" : "Copied to clipboard"), fail);
+        break;
+      case "copyPath":
+        navigator.clipboard.writeText(paths.join("\n")).then(() => toast.success(paths.length > 1 ? "Copied paths" : "Copied path"), fail);
+        break;
+      case "reveal":
+        void api.reveal(paths[0]).catch(fail);
+        break;
+      case "trash":
+        if (clips.length > 1) setConfirm(clips);
+        else void trash(clips);
+        break;
+      case "move":
+        break;
+    }
+  };
+
+  /** Opens the menu for `e` at a point, or under the row of the focused clip. */
+  const openMenu = (e: ClipEntry, at: { x: number; y: number; align: "start" | "end" }, move?: boolean) => setMenu({ ...at, targets: targetsFor(e), move });
+  const menuAtRow = (e: ClipEntry, i: number, move?: boolean) => {
+    const box = scroller.current?.getBoundingClientRect();
+    if (!box) return;
+    openMenu(e, { x: box.left + 72, y: box.top + tops[i] + rowHeight(rows[i]) - (scroller.current?.scrollTop ?? 0), align: "start" }, move);
   };
 
   const pick = (entry: ClipEntry, ev: React.MouseEvent) => {
@@ -361,36 +507,62 @@ export function ClipList({
       for (let i = from + dir; i >= 0 && i < rows.length; i += dir) if (rows[i].kind !== "note") return i;
       return from;
     };
-    // Ctrl/Cmd/Alt chords belong to the app; Ctrl+A and Ctrl+C are the list's own.
+    // Ctrl/Cmd/Alt chords belong to the app, except these.
     const chord = k.ctrlKey || k.metaKey || k.altKey;
-    if (chord && !(k.key === "a" || k.key === "c" || k.key === "Delete" || k.key === "Enter")) return;
+    const combo = `${k.altKey ? "alt+" : ""}${k.shiftKey ? "shift+" : ""}${k.key.toLowerCase()}`;
+    const own = ["a", "c", "alt+c", "delete", "enter", "shift+enter", "shift+b", "shift+m"];
+    if (chord && !((k.ctrlKey || k.metaKey) && own.includes(combo))) return;
+    const clip = row?.kind === "clip" ? row.entry : null;
+    /** What a key acts on: the selection, else the focused clip. */
+    const acts = () => (picked > 0 ? selectedClips() : clip ? [clip] : []);
     let handled = true;
-    switch (chord ? `chord:${k.key}` : k.key) {
+    switch (chord ? `chord:${combo}` : k.key) {
       case "chord:a":
-        if (k.altKey || k.shiftKey) return;
         onSelection(sel.selectAll(selection, visibleClips));
         break;
       case "chord:c":
-        if (k.altKey || k.shiftKey) return;
-        {
-          const files = selection.items.size > 0 ? sel.paths(selection) : row?.kind === "clip" ? [row.entry.path] : [];
-          if (files.length === 0) return;
-          api.copyFiles(files).then(() => toast.success(files.length > 1 ? "Copied files to clipboard" : "Copied to clipboard"), (e) => toast.error(errorText(e)));
-        }
+      case "chord:alt+c":
+        if (acts().length === 0) return;
+        act(combo === "c" ? "copyFile" : "copyPath", acts());
         break;
-      case "chord:Delete":
-        if (k.altKey || k.shiftKey || !canTrash || row?.kind !== "clip") return;
-        api.trashFile(row.entry.path).then(
-          () => {
-            removeClip(row.entry.path);
-            toast.success("Moved to the trash");
-          },
-          (e) => toast.error(errorText(e)),
-        );
+      case "chord:delete":
+        // Outside Exports the key stays the player's (delete the segment).
+        if (!canTrash) return;
+        if (acts().length > 0) act("trash", acts());
         break;
-      case "chord:Enter":
-        if (!k.shiftKey || k.altKey || row?.kind !== "clip") return;
-        void api.reveal(row.entry.path).catch((e) => toast.error(errorText(e)));
+      case "chord:enter":
+        if (!clip) return;
+        act("player", [clip]);
+        break;
+      case "chord:shift+enter":
+        if (!clip) return;
+        act("reveal", [clip]);
+        break;
+      case "chord:shift+b":
+        if (acts().length === 0) return;
+        act("queue", acts());
+        break;
+      case "chord:shift+m":
+        if (!clip) return;
+        menuAtRow(clip, at, true);
+        break;
+      case "Delete":
+        // Outside Exports the key stays the player's (delete the segment).
+        if (!canTrash) return;
+        if (acts().length > 0) act("trash", acts());
+        break;
+      case "F2":
+        if (!clip) return;
+        act("rename", [clip]);
+        break;
+      case "R":
+        if (acts().length === 0) return;
+        act("reel", acts());
+        break;
+      case "ContextMenu":
+      case "F10":
+        if (!clip || (k.key === "F10" && !k.shiftKey)) return;
+        menuAtRow(clip, at);
         break;
       case "x":
       case "X":
@@ -550,12 +722,17 @@ export function ClipList({
                   selected={selection.items.has(r.entry.path)}
                   cursor={r.key === cursor}
                   useCreated={useCreated}
-                  canTrash={canTrash}
+                  editing={editing === r.entry.path}
                   onOpen={(e, ev) => {
                     setCursor(r.key);
                     pick(e, ev);
                   }}
-                  onRemoved={removeClip}
+                  onMenu={(e, where) => {
+                    setCursor(r.key);
+                    openMenu(e, where);
+                  }}
+                  onRename={renameClip}
+                  onEditEnd={endEdit}
                 />
               );
             })}
@@ -573,17 +750,46 @@ export function ClipList({
                 Clear
               </Button>
             </Tooltip>
-            <Tooltip label={<>Export each file <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>B</Kbd></>}>
-              <Button variant="primary" size="sm" onClick={() => onExportFiles(pickedPaths)}>
-                Export
+            <Tooltip label="More actions">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="More actions"
+                onClick={(ev) => {
+                  const r = ev.currentTarget.getBoundingClientRect();
+                  setMenu({ x: r.right, y: r.bottom, align: "end", targets: selectedClips() });
+                }}
+              >
+                <MoreHorizontal />
               </Button>
             </Tooltip>
           </div>
-          <span className="truncate text-2xs text-fg-muted tabular" title={summary}>
-            {summary}
-          </span>
+          <div className="flex h-7 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-2xs text-fg-muted tabular" title={summary}>
+              {summary}
+            </span>
+            <Tooltip label={<>Add to queue <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>B</Kbd></>}>
+              <Button variant="primary" size="sm" disabled={!ready} onClick={() => onExportFiles(pickedPaths)}>
+                Add to queue
+              </Button>
+            </Tooltip>
+          </div>
         </div>
       )}
+      <ClipMenu at={menu} model={model} places={choices} actions={{ act, moveTo: moveClips }} onClose={() => setMenu(null)} onClosed={() => !editingRef.current && scroller.current?.focus()} />
+      <TrashDialog
+        count={confirm?.length ?? null}
+        onCancel={() => {
+          setConfirm(null);
+          scroller.current?.focus();
+        }}
+        onConfirm={() => {
+          const clips = confirm ?? [];
+          setConfirm(null);
+          void trash(clips);
+          scroller.current?.focus();
+        }}
+      />
     </div>
   );
 }
