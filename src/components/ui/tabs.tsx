@@ -1,5 +1,6 @@
 import { Tabs as T, ToggleGroup as G } from "radix-ui";
 import type * as React from "react";
+import { Why } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 export const Tabs = T.Root;
@@ -30,21 +31,27 @@ export function Segmented<V extends string>({
   options,
   className,
   size = "md",
+  disabled,
 }: {
   value: V;
   onValueChange: (v: V) => void;
-  options: { value: V; label: React.ReactNode; disabled?: boolean }[];
+  /** `why` is shown as a tooltip while the option is disabled. */
+  options: { value: V; label: React.ReactNode; disabled?: boolean; why?: string | null }[];
   className?: string;
   size?: "sm" | "md";
+  /** Every option off (wrap in `Why` to say why). */
+  disabled?: boolean;
 }) {
   return (
     <G.Root
       type="single"
       value={value}
+      disabled={disabled}
       onValueChange={(v) => v && onValueChange(v as V)}
       className={cn("inline-flex rounded-md border border-line-strong bg-app p-0.5", className)}
     >
-      {options.map((o) => (
+      {options.map((o) => {
+        const item = (
         <G.Item
           key={o.value}
           value={o.value}
@@ -56,7 +63,15 @@ export function Segmented<V extends string>({
         >
           {o.label}
         </G.Item>
-      ))}
+        );
+        return o.disabled && o.why ? (
+          <Why key={o.value} reason={o.why} className="flex-1">
+            {item}
+          </Why>
+        ) : (
+          item
+        );
+      })}
     </G.Root>
   );
 }

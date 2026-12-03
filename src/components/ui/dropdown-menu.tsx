@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 export const DropdownMenu = D.Root;
 export const DropdownMenuTrigger = D.Trigger;
 export const DropdownMenuGroup = D.Group;
+export const DropdownMenuRadioGroup = D.RadioGroup;
 
 export function DropdownMenuContent({ className, sideOffset = 4, ...props }: React.ComponentProps<typeof D.Content>) {
   return (
@@ -67,6 +68,19 @@ export function DropdownMenuTickItem({ className, children, checked, ...props }:
       </span>
       {children}
     </D.CheckboxItem>
+  );
+}
+
+/** One of a group of choices; `description` is a second, muted line (the reason when it is disabled). */
+export function DropdownMenuRadioItem({ className, children, description, ...props }: React.ComponentProps<typeof D.RadioItem> & { description?: React.ReactNode }) {
+  return (
+    <D.RadioItem className={cn(item, "pr-7", description && "h-auto min-h-7 flex-col items-start justify-center gap-0 py-1", className)} {...props}>
+      <span>{children}</span>
+      {description && <span className="text-2xs text-fg-faint">{description}</span>}
+      <D.ItemIndicator className="absolute top-2 right-2 flex">
+        <Check />
+      </D.ItemIndicator>
+    </D.RadioItem>
   );
 }
 

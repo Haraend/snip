@@ -26,14 +26,18 @@ export interface Transition {
   /** "videos": between reel videos only; "all": between every two segments. */
   scope: "videos" | "all";
 }
-export type Vertical = "off" | "crop" | "blur";
+/** How a picture is brought to another shape: cut to it, or shown whole over a blurred copy of itself. */
+export type Fill = "crop" | "blur";
+export type AudioMode = "mix" | "separate";
 export interface Effects {
   fadeIn: number;
   fadeOut: number;
   bars: boolean;
   pop: boolean;
   sharpen: boolean;
-  vertical: Vertical;
+  /** Output shape, "W:H" (positive numbers, 4:1 to 1:4); null keeps the source's. */
+  aspect: string | null;
+  fill: Fill;
 }
 
 /** Everything about an export except the selection and the audio tracks. */
@@ -58,6 +62,8 @@ export interface ExportSettings {
   gainDb: number;
   normalize: boolean;
   container: Container | null;
+  /** Several ticked tracks: mixed into one, or each kept as its own track. */
+  audioMode: AudioMode;
   effects: Effects;
 }
 
@@ -243,6 +249,8 @@ export interface Summary {
   estimateExact: boolean;
   copyFits: boolean;
   copyBytes: number | null;
+  /** Audio tracks the output will really have; absent from older backends. */
+  audioTracks?: number;
 }
 
 export interface PlanPreview {

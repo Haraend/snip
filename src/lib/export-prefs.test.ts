@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExportPrefs, Transition } from "./api.ts";
-import { cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, migratePrefs, sameSettings, settingsOf } from "./export-prefs.ts";
+import { aspectFrame, BUILTIN_PRESETS, cycleAspect, cycleStyle, DEFAULT_PREFS, DEFAULT_SETTINGS, effectCount, effectiveEffects, effectiveTransition, exportOptions, filesOptions, migratePrefs, outputFrame, parseAspect, resolvedFps, resolvedResolution, sameSettings, settingsOf, tickedCount, trackSummary } from "./export-prefs.ts";
 import { setSpeed, setVolume, toRanges } from "./segments.ts";
 
 const live = { copy: false, tools: null };
@@ -47,14 +47,15 @@ test("cycling skips unavailable styles and wraps both ways", () => {
 });
 
 test("effects drop for stream copy and for what this build lacks", () => {
-  const e = { fadeIn: 1, fadeOut: 2, bars: true, pop: true, sharpen: true, vertical: "blur" as const };
+  const e = { fadeIn: 1, fadeOut: 2, bars: true, pop: true, sharpen: true, aspect: "9:16", fill: "blur" as const };
   assert.deepEqual(effectiveEffects(e, live), e);
   assert.deepEqual(effectiveEffects(e, { copy: true, tools: null }), DEFAULT_SETTINGS.effects);
-  const part = effectiveEffects(e, { copy: false, tools: { unavailableEffects: ["sharpen", "fadeOut", "vertical"] } });
-  assert.deepEqual(part, { fadeIn: 1, fadeOut: 0, bars: true, pop: true, sharpen: false, vertical: "off" });
-  assert.equal(effectCount(e), 6);
+  const part = effectiveEffects(e, { copy: false, tools: { unavailableEffects: ["sharpen", "fadeOut", "aspect"] } });
+  assert.deepEqual(part, { fadeIn: 1, fadeOut: 0, bars: true, pop: true, sharpen: false, aspect: null, fill: "blur" });
+  assert.equal(effectCount(e), 5, "the aspect ratio is a Video tab setting and does not count");
   assert.equal(effectCount(DEFAULT_SETTINGS.effects), 0);
-  assert.equal(effectCount({ ...DEFAULT_SETTINGS.effects, fadeIn: 0.5, vertical: "crop" }), 2);
+  assert.equal(effectCount({ ...DEFAULT_SETTINGS.effects, fadeIn: 0.5, aspect: "1:1" }), 1);
+  assert.equal(effectiveEffects({ ...e, aspect: "9:1" }, live).aspect, null, "outside 4:1 to 1:4");
 });
 
 test("transition: none for a cut, copy, an unavailable style or no length", () => {
@@ -72,7 +73,7 @@ test("single export sends the active segment's speed and volume and the effects"
   assert.equal(o.playbackSpeed, 0.5);
   assert.equal(o.volume, 0);
   assert.equal(o.transition, undefined);
-  assert.deepEqual(o.effects, { fadeIn: 0.5, fadeOut: 0, bars: true, pop: false, sharpen: false, vertical: "off" });
+  assert.deepEqual(o.effects, { fadeIn: 0.5, fadeOut: 0, bars: true, pop: false, sharpen: false, aspect: null, fill: "crop" });
   assert.equal(o.speed, "balanced", "the encoder preset keeps its own key");
   const plain = json(exportOptions("single", DEFAULT_PREFS, live, base, { start: 5, end: 15 }));
   assert.equal(plain.playbackSpeed, 1);
@@ -104,4 +105,100 @@ test("whole-file exports send defaults for speed and volume", () => {
   assert.equal(o.effects.sharpen, true);
   assert.equal(o.gpu, true);
   assert.equal(o.transition, undefined);
+});
+
+test("an old vertical setting becomes a 9:16 aspect with that fill, in the prefs and in presets", () => {
+  const old = { effects: { bars: true, vertical: "blur" } } as unknown as Partial<ExportPrefs>;
+  const p = migratePrefs(old);
+  assert.deepEqual(p.effects, { ...DEFAULT_SETTINGS.effects, bars: true, aspect: "9:16", fill: "blur" });
+  assert.equal("vertical" in p.effects, false);
+  assert.equal(migratePrefs({ effects: { vertical: "crop" } } as unknown as Partial<ExportPrefs>).effects.fill, "crop");
+  assert.equal(migratePrefs({ effects: { vertical: "crop" } } as unknown as Partial<ExportPrefs>).effects.aspect, "9:16");
+  const off = migratePrefs({ effects: { vertical: "off" } } as unknown as Partial<ExportPrefs>);
+  assert.deepEqual(off.effects, DEFAULT_SETTINGS.effects);
+  const withPreset = migratePrefs({ presets: [{ name: "x", settings: { ...settingsOf(DEFAULT_PREFS), effects: { vertical: "crop" } } }] } as unknown as Partial<ExportPrefs>);
+  assert.equal(withPreset.presets[0].settings.effects.aspect, "9:16");
+  assert.equal("vertical" in withPreset.presets[0].settings.effects, false);
+  assert.equal(withPreset.presets[0].settings.audioMode, "mix");
+  assert.equal(migratePrefs({ effects: { aspect: "1:1", vertical: "blur" } } as unknown as Partial<ExportPrefs>).effects.aspect, "1:1", "a new aspect wins");
+});
+
+test("defaults: no aspect, crop fill, mix; settings carry no stale keys", () => {
+  assert.equal(DEFAULT_SETTINGS.effects.aspect, null);
+  assert.equal(DEFAULT_SETTINGS.effects.fill, "crop");
+  assert.equal(DEFAULT_SETTINGS.audioMode, "mix");
+  assert.equal(migratePrefs({ audioMode: "separate" } as Partial<ExportPrefs>).audioMode, "separate");
+  const stale = { ...DEFAULT_PREFS, effects: { ...DEFAULT_SETTINGS.effects, vertical: "crop" } } as unknown as ExportPrefs;
+  assert.equal("vertical" in settingsOf(stale).effects, false);
+  assert.equal(sameSettings(DEFAULT_PREFS, { ...DEFAULT_PREFS, audioMode: "separate" }), false);
+  assert.equal(sameSettings(DEFAULT_PREFS, withFx({ aspect: "16:9" })), false);
+});
+
+test("size presets are 8, 10, 20, 50, 500 and the default goal stays 10", () => {
+  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.settings.goal), [8, 10, 20, 50, 500].map((mb) => ({ kind: "size", mb })));
+  assert.deepEqual(BUILTIN_PRESETS.map((p) => p.name), ["Under 8 MB", "Under 10 MB", "Under 20 MB", "Under 50 MB", "Under 500 MB"]);
+  assert.deepEqual(DEFAULT_SETTINGS.goal, { kind: "size", mb: 10 });
+});
+
+test("aspect parsing: positive numbers, decimals, limits 4:1 to 1:4", () => {
+  assert.deepEqual(parseAspect("16:9"), { w: 16, h: 9 });
+  assert.deepEqual(parseAspect("2.39:1"), { w: 2.39, h: 1 });
+  assert.deepEqual(parseAspect("4:1"), { w: 4, h: 1 });
+  assert.deepEqual(parseAspect("1:4"), { w: 1, h: 4 });
+  for (const bad of ["", null, "16", "16:", "0:1", "1:0", "-1:1", "5:1", "1:5", "a:b", "1:1:1"]) assert.equal(parseAspect(bad), null, String(bad));
+});
+
+test("cycling the aspect goes through the presets, wraps, and takes a custom shape to either end", () => {
+  assert.equal(cycleAspect(null, 1), "16:9");
+  assert.equal(cycleAspect("9:16", 1), null);
+  assert.equal(cycleAspect(null, -1), "9:16");
+  assert.equal(cycleAspect("16:9", -1), null);
+  assert.equal(cycleAspect("2.39:1", 1), null);
+  assert.equal(cycleAspect("2.39:1", -1), "9:16");
+});
+
+test("frame after the aspect step: crop is the largest even box inside, blur keeps the short side and caps the long one", () => {
+  const hd = { w: 1920, h: 1080 };
+  assert.deepEqual(aspectFrame(hd, null, "crop"), hd);
+  assert.deepEqual(aspectFrame(hd, "16:9", "crop"), hd);
+  assert.deepEqual(aspectFrame(hd, "1:1", "crop"), { w: 1080, h: 1080 });
+  assert.deepEqual(aspectFrame(hd, "9:16", "crop"), { w: 607 & ~1, h: 1080 });
+  assert.deepEqual(aspectFrame(hd, "21:9", "crop"), { w: 1920, h: 822 });
+  assert.deepEqual(aspectFrame({ w: 2560, h: 1440 }, "4:3", "crop"), { w: 1920, h: 1440 });
+  assert.deepEqual(aspectFrame(hd, "9:16", "blur"), { w: 1080, h: 1920 });
+  assert.deepEqual(aspectFrame(hd, "1:1", "blur"), { w: 1080, h: 1080 });
+  assert.deepEqual(aspectFrame(hd, "21:9", "blur"), { w: 1920, h: 822 });
+  assert.deepEqual(aspectFrame({ w: 1080, h: 1920 }, "16:9", "blur"), { w: 1920, h: 1080 });
+  assert.deepEqual(aspectFrame(hd, "16:9", "blur"), hd);
+  assert.deepEqual(aspectFrame(hd, "nonsense", "blur"), hd);
+});
+
+test("outputFrame applies crop and rotation first, then the aspect", () => {
+  const probe = { video: { width: 1920, height: 1080, rotation: 0, fps: 30 } } as unknown as Parameters<typeof outputFrame>[0];
+  const s = { ...DEFAULT_SETTINGS, effects: { ...DEFAULT_SETTINGS.effects, aspect: "1:1" } };
+  assert.deepEqual(outputFrame(probe, s), { w: 1080, h: 1080 });
+  assert.deepEqual(outputFrame(probe, { ...s, rotate: 90 }), { w: 1080, h: 1080 });
+  assert.deepEqual(outputFrame(probe, { ...s, effects: { ...s.effects, aspect: "16:9" }, rotate: 90 }), { w: 1080, h: 606 });
+  assert.equal(outputFrame(null, s), null);
+});
+
+test("track summary names the mode only for several tracks", () => {
+  assert.equal(trackSummary(3, [0, 1], "mix"), "Tracks 1+2 · mixed");
+  assert.equal(trackSummary(2, [0, 1], "separate"), "All tracks · separate");
+  assert.equal(trackSummary(3, [1], "separate"), "Track 2");
+  assert.equal(trackSummary(3, [0, 1]), "Tracks 1+2");
+  assert.equal(trackSummary(3, [0, 2], "separate", true), "1+3 · separate");
+  assert.equal(trackSummary(2, [0, 1], "mix", true), "All · mixed");
+  assert.equal(trackSummary(3, [1], "mix", true), "Track 2");
+  assert.equal(trackSummary(2, [], "mix"), "No audio");
+  assert.equal(tickedCount(2, [0, 1, 5, 1]), 2);
+});
+
+test("Auto resolves to what the plan chose", () => {
+  const s = { width: 1280, height: 720, fps: 29.97 } as Parameters<typeof resolvedFps>[0];
+  assert.equal(resolvedResolution(s), "720p");
+  assert.equal(resolvedResolution({ width: 720, height: 1280 } as Parameters<typeof resolvedFps>[0]), "720p");
+  assert.equal(resolvedFps(s), "29.97 fps");
+  assert.equal(resolvedResolution(undefined), null);
+  assert.equal(resolvedFps({ fps: null } as Parameters<typeof resolvedFps>[0]), null);
 });
