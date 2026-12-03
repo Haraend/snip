@@ -12,7 +12,6 @@ import { Player, type PlayerHandle, type PlayerStatus } from "@/components/playe
 import { SettingsPage } from "@/components/settings-page";
 import { AppShell, PageHeader, Sidebar, SidebarFooter, SidebarHeader, SidebarItem, SidebarSection, SidebarSpacer, ThemeSwitch } from "@/components/shell";
 import { ShortcutsDialog } from "@/components/shortcuts";
-import type { Selection } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
@@ -21,6 +20,7 @@ import {
   type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
 import { isInside } from "@/lib/clip-tree";
+import { fit, full, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -59,7 +59,8 @@ export default function App() {
   const [lastPath, setLastPath] = useState<string | null>(null);
   const [status, setStatus] = useState<PlayerStatus>({ kind: "idle" });
   const [duration, setDuration] = useState(0);
-  const [sel, setSel] = useState<Selection>({ start: 0, end: 0 });
+  const durationRef = useRef(0);
+  const [segs, setSegs] = useState<Segments>(() => full(0));
   const [frames, setFrames] = useState<(string | null)[]>([]);
   const [prefs, setPrefsState] = useState<ExportPrefs>(DEFAULT_PREFS);
   const [dragging, setDragging] = useState(false);
@@ -134,7 +135,8 @@ export default function App() {
       setFrames([]);
       setProbe(null);
       setDuration(0);
-      setSel({ start: 0, end: 0 });
+      durationRef.current = 0;
+      setSegs(full(0));
       setStatus({ kind: "loading" });
       let o: OpenInfo;
       try {
@@ -154,11 +156,10 @@ export default function App() {
           if (mediaRef.current !== o) return;
           setProbe(p);
           // The element's own duration wins when it is already known.
-          setDuration((old) => {
-            if (old > 0) return old;
-            setSel({ start: 0, end: p.duration });
-            return p.duration;
-          });
+          if (durationRef.current > 0) return;
+          durationRef.current = p.duration;
+          setDuration(p.duration);
+          setSegs(full(p.duration));
         })
         .catch((e) => {
           if (mediaRef.current === o) setStatus({ kind: "error", message: errorText(e) });
@@ -186,11 +187,11 @@ export default function App() {
   }, [opened, status.kind, duration]);
 
   const onDuration = useCallback((d: number) => {
-    setDuration((old) => {
-      // Keep a full-length selection full-length when the element knows the duration better.
-      setSel((s) => (Math.abs(s.end - old) < 0.01 || s.end > d ? { start: Math.min(s.start, d), end: d } : s));
-      return d;
-    });
+    // Segments that ran to the old end follow the element's own duration.
+    const was = durationRef.current;
+    durationRef.current = d;
+    setSegs((s) => fit(s, d, was));
+    setDuration(d);
   }, []);
 
   const pickFile = useCallback(async () => {
@@ -268,6 +269,16 @@ export default function App() {
         exporter.current?.start();
         return;
       }
+      if (mod && (e.key === "j" || e.key === "J")) {
+        e.preventDefault();
+        exporter.current?.toggleJoin();
+        return;
+      }
+      if (mod && e.shiftKey && (e.key === "c" || e.key === "C") && !isTyping(e.target)) {
+        e.preventDefault();
+        exporter.current?.copyResult();
+        return;
+      }
       if (mod || e.altKey || isTyping(e.target) || view !== "player") return;
       const p = player.current;
       if (!p) return;
@@ -287,6 +298,11 @@ export default function App() {
         O: () => p.jumpOut(),
         m: () => p.toggleMute(),
         p: () => p.playSelection(),
+        n: () => p.addSegment(),
+        Delete: () => p.removeSegment(),
+        Backspace: () => p.removeSegment(),
+        "[": () => p.prevSegment(),
+        "]": () => p.nextSegment(),
         "?": () => setShortcuts(true),
       };
       const fn = handled[k];
@@ -466,11 +482,11 @@ export default function App() {
               status={status}
               fps={probe?.video?.fps ?? 30}
               duration={duration}
-              sel={sel}
+              segments={segs}
               frames={frames}
               hasMedia={!!opened}
               onDuration={onDuration}
-              onSel={setSel}
+              onSegments={setSegs}
               onStatus={setStatus}
               onOpen={() => void pickFile()}
               onRetry={() => lastPath && void openFile(lastPath)}
@@ -478,7 +494,7 @@ export default function App() {
             <ExportBar
               ref={exporter}
               media={media}
-              sel={sel}
+              segments={segs}
               prefs={prefs}
               onPrefs={setPrefs}
               tools={tools}

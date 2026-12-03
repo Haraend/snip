@@ -234,6 +234,23 @@ impl Default for ExportOptions {
     }
 }
 
+/// One range of one input file. A join concatenates a list of these, in order; the pieces may
+/// come from different files.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Piece {
+    pub input: PathBuf,
+    /// Seconds from the start of `input`, as for `ExportOptions::start`.
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Piece {
+    pub fn length(&self) -> f64 {
+        self.end - self.start
+    }
+}
+
 /// What this ffmpeg build can do.
 #[derive(Debug, Clone, Default)]
 pub struct Caps {
@@ -578,6 +595,21 @@ pub struct Plan {
     audio: Vec<String>,
     muxer: Vec<String>,
     two_pass: TwoPass,
+    /// A join: the inputs in order (empty for a single selection).
+    pieces: Vec<Piece>,
+    /// Stream-copy join: one copy plan per piece (cut to temp files, then concatenated).
+    cuts: Vec<Plan>,
+}
+
+/// Work-folder names of a stream-copy join (relative: ffmpeg runs with the work folder as cwd).
+pub const CONCAT_LIST: &str = "snip-cuts.txt";
+
+fn cut_name(i: usize, ext: &str) -> String {
+    format!("snip-cut-{i}.{ext}")
+}
+
+fn base_flags() -> Vec<OsString> {
+    s(&["-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats"]).into_iter().map(OsString::from).collect()
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -627,22 +659,59 @@ impl Plan {
         runs.join(" && ")
     }
 
+    /// A stream-copy join: cut every piece to a temp file, then concatenate (see `argv`).
+    pub fn is_copy_join(&self) -> bool {
+        !self.cuts.is_empty()
+    }
+
+    /// Length of the piece cut by run `i` of a stream-copy join.
+    pub fn cut_length(&self, i: usize) -> f64 {
+        self.cuts.get(i).map_or(self.length, |c| c.length)
+    }
+
+    /// The concat demuxer's list file for a stream-copy join.
+    pub fn concat_list(&self) -> String {
+        (0..self.cuts.len()).map(|i| format!("file '{}'\n", cut_name(i, self.ext))).collect()
+    }
+
     pub fn passes(&self) -> usize {
         if self.two_pass == TwoPass::No { 1 } else { 2 }
     }
 
     /// One argv per ffmpeg invocation (two for two-pass). Run with the job's work dir as cwd.
+    /// For a join `input` is unused: the plan carries its pieces. A stream-copy join is one cut
+    /// per piece followed by the concatenation.
     pub fn argv(&self, input: &Path, output: &Path) -> Vec<Vec<OsString>> {
-        let head = || {
-            let mut a: Vec<OsString> = s(&["-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats"])
-                .into_iter()
-                .map(OsString::from)
-                .collect();
-            if self.start > 0.0005 {
-                a.extend(["-ss".into(), format!("{:.3}", self.start).into()]);
+        if self.is_copy_join() {
+            let mut runs: Vec<Vec<OsString>> = Vec::new();
+            for (i, (cut, piece)) in self.cuts.iter().zip(&self.pieces).enumerate() {
+                runs.extend(cut.argv(&piece.input, Path::new(&cut_name(i, self.ext))));
             }
-            a.extend(["-i".into(), input.as_os_str().to_owned()]);
-            a.extend(["-t".into(), format!("{:.3}", self.length).into()]);
+            let mut a = base_flags();
+            a.extend(s(&["-f", "concat", "-safe", "0", "-i", CONCAT_LIST, "-c", "copy"]).into_iter().map(OsString::from));
+            if self.ext == "mp4" {
+                a.extend(s(&["-movflags", "+faststart"]).into_iter().map(OsString::from));
+            }
+            a.push(output.as_os_str().to_owned());
+            runs.push(a);
+            return runs;
+        }
+        let head = || {
+            let mut a = base_flags();
+            if self.pieces.is_empty() {
+                if self.start > 0.0005 {
+                    a.extend(["-ss".into(), format!("{:.3}", self.start).into()]);
+                }
+                a.extend(["-i".into(), input.as_os_str().to_owned()]);
+                a.extend(["-t".into(), format!("{:.3}", self.length).into()]);
+            } else {
+                for pc in &self.pieces {
+                    if pc.start > 0.0005 {
+                        a.extend(["-ss".into(), format!("{:.3}", pc.start).into()]);
+                    }
+                    a.extend(["-t".into(), format!("{:.3}", pc.length()).into(), "-i".into(), pc.input.as_os_str().to_owned()]);
+                }
+            }
             a
         };
         let push = |a: &mut Vec<OsString>, v: &[String]| a.extend(v.iter().map(OsString::from));
@@ -724,12 +793,8 @@ struct AudioMap {
     tracks: Vec<usize>,
 }
 
-fn audio_mapping(p: &Probe, o: &ExportOptions) -> Result<Option<AudioMap>, String> {
-    let tracks = selected_tracks(p, o)?;
-    if tracks.is_empty() {
-        return Ok(None);
-    }
-    let channels = tracks.iter().map(|i| p.audio[*i].channels).max().unwrap_or(2);
+/// Gain and loudness normalisation, applied to the mixed audio.
+fn audio_filters(o: &ExportOptions) -> Vec<String> {
     let mut af: Vec<String> = Vec::new();
     if o.gain_db.is_finite() && o.gain_db.abs() >= 0.005 {
         af.push(format!("volume={}dB", fmt_mb(o.gain_db)));
@@ -738,6 +803,16 @@ fn audio_mapping(p: &Probe, o: &ExportOptions) -> Result<Option<AudioMap>, Strin
         af.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
         af.push("aresample=48000".into());
     }
+    af
+}
+
+fn audio_mapping(p: &Probe, o: &ExportOptions) -> Result<Option<AudioMap>, String> {
+    let tracks = selected_tracks(p, o)?;
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let channels = tracks.iter().map(|i| p.audio[*i].channels).max().unwrap_or(2);
+    let af = audio_filters(o);
     let (map, graph) = match tracks.len() {
         1 if af.is_empty() => (format!("0:a:{}", tracks[0]), None),
         1 => ("[a]".into(), Some(format!("[0:a:{}]{}[a]", tracks[0], af.join(",")))),
@@ -867,19 +942,187 @@ fn even(x: f64) -> u32 {
     ((x / 2.0).round() as u32).max(1) * 2
 }
 
+/// Several pieces being joined: the pieces and what each file contains.
+struct Join<'a> {
+    pieces: &'a [Piece],
+    probes: &'a [&'a Probe],
+}
+
 /// Build the plan for `opts` on the file described by `p`.
 pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> {
-    if !(o.start.is_finite() && o.end.is_finite()) || o.start < 0.0 {
-        return Err("Invalid selection".into());
+    build_inner(p, o, caps, None)
+}
+
+/// Build the plan that joins `pieces` (probed as `probes`, same order) into one output, encoded
+/// once. The selection fields of `o` are ignored; every other option applies to the whole.
+/// Picture and audio are normalised to one size, frame rate and layout (those of the first
+/// piece unless `o` says otherwise); pieces of another shape are letterboxed, never stretched,
+/// and a piece without audio is silent. With the original-quality goal the pieces are cut with
+/// stream copy and concatenated without re-encoding (`Plan::is_copy_join`).
+pub fn build_join(pieces: &[Piece], probes: &[&Probe], o: &ExportOptions, caps: &Caps) -> Result<Plan, String> {
+    if pieces.is_empty() || pieces.len() != probes.len() {
+        return Err("Add at least one piece".into());
     }
-    if p.duration > 0.0 && o.start >= p.duration {
-        return Err("The selection starts after the end of the clip".into());
+    let first = ExportOptions { start: pieces[0].start, end: pieces[0].end, ..o.clone() };
+    if pieces.len() == 1 {
+        return build(probes[0], &first, caps);
     }
-    let length = o.end - o.start;
-    if length < 0.04 {
-        return Err("Select a longer range".into());
+    build_inner(probes[0], &first, caps, Some(Join { pieces, probes }))
+}
+
+/// The tracks of each piece that the export includes (ticked and present in that piece).
+fn join_tracks(j: &Join, o: &ExportOptions) -> Vec<Vec<usize>> {
+    j.probes
+        .iter()
+        .map(|p| {
+            let mut v: Vec<usize> = match &o.audio {
+                None => (0..p.audio.len()).collect(),
+                Some(l) => l.iter().copied().filter(|i| *i < p.audio.len()).collect(),
+            };
+            v.sort_unstable();
+            v.dedup();
+            v
+        })
+        .collect()
+}
+
+/// Audio of a join: present when any piece has a ticked track. The graph is filled in later.
+fn join_audio_map(j: &Join, o: &ExportOptions) -> Option<AudioMap> {
+    let tracks = join_tracks(j, o);
+    let (i, t) = tracks.iter().enumerate().find(|(_, t)| !t.is_empty())?;
+    let channels = t.iter().map(|k| j.probes[i].audio[*k].channels).max().unwrap_or(2);
+    Some(AudioMap { map: "[a]".into(), graph: Some(String::new()), channels, tracks: vec![] })
+}
+
+/// Per-piece picture chains (`pre` first, then the common frame rate and size with letterboxing)
+/// and the concat of them into `[v]`.
+fn join_video_graph(n: usize, pre: &[String], fps: f64, (w, h): (u32, u32)) -> String {
+    let pre = if pre.is_empty() { String::new() } else { format!("{},", pre.join(",")) };
+    let mut g: Vec<String> = (0..n)
+        .map(|i| {
+            format!(
+                "[{i}:v:0]{pre}fps={},scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[v{i}]",
+                fmt_fps(fps)
+            )
+        })
+        .collect();
+    let ins: String = (0..n).map(|i| format!("[v{i}]")).collect();
+    g.push(format!("{ins}concat=n={n}:v=1:a=0[v]"));
+    g.join(";")
+}
+
+/// Per-piece audio (the ticked tracks mixed, 48 kHz, one layout, exactly the piece's length,
+/// silence when the piece has none), concatenated, then gain/normalisation, into `[a]`.
+fn join_audio_graph(pieces: &[Piece], tracks: &[Vec<usize>], mono: bool, af: &[String]) -> String {
+    let layout = if mono { "mono" } else { "stereo" };
+    let fmt = format!("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts={layout}");
+    let mut g: Vec<String> = pieces
+        .iter()
+        .zip(tracks)
+        .enumerate()
+        .map(|(i, (pc, t))| {
+            let len = format!("{:.3}", pc.length());
+            let tail = format!("{fmt},apad=whole_dur={len},atrim=duration={len},asetpts=PTS-STARTPTS[a{i}]");
+            match t.len() {
+                0 => format!("anullsrc=r=48000:cl={layout},atrim=duration={len},asetpts=PTS-STARTPTS[a{i}]"),
+                1 => format!("[{i}:a:{}]{tail}", t[0]),
+                n => {
+                    let ins: String = t.iter().map(|k| format!("[{i}:a:{k}]")).collect();
+                    format!("{ins}amix=inputs={n}:duration=longest:normalize=0,{tail}")
+                }
+            }
+        })
+        .collect();
+    let ins: String = (0..pieces.len()).map(|i| format!("[a{i}]")).collect();
+    let n = pieces.len();
+    if af.is_empty() {
+        g.push(format!("{ins}concat=n={n}:v=0:a=1[a]"));
+    } else {
+        g.push(format!("{ins}concat=n={n}:v=0:a=1[ac]"));
+        g.push(format!("[ac]{}[a]", af.join(",")));
     }
-    let amap = audio_mapping(p, o)?;
+    g.join(";")
+}
+
+/// What decides whether pieces can be stream-copied into one file.
+type CopySig = (Option<(String, u32, u32)>, Option<(String, u32, u32)>);
+
+fn copy_sig(p: &Probe, tracks: &[usize]) -> CopySig {
+    let v = p.video.as_ref().map(|v| (v.codec.clone(), v.width, v.height));
+    let a = tracks.first().map(|i| (p.audio[*i].codec.clone(), p.audio[*i].channels, p.audio[*i].sample_rate));
+    (v, a)
+}
+
+/// Stream-copy join: each piece is cut (keyframe before its in point), then the cuts are
+/// concatenated without re-encoding. All pieces need the same codecs and picture size.
+fn build_copy_join(j: &Join, o: &ExportOptions, caps: &Caps, length: f64) -> Result<Plan, String> {
+    let tracks = join_tracks(j, o);
+    let mut cuts: Vec<Plan> = Vec::new();
+    for (i, (pc, pr)) in j.pieces.iter().zip(j.probes).enumerate() {
+        let c = ExportOptions { start: pc.start, end: pc.end, ..o.clone() };
+        let cut = build(pr, &c, caps).map_err(|e| format!("Piece {}: {e}", i + 1))?;
+        if cut.ext != cuts.first().map_or(cut.ext, |f| f.ext) {
+            return Err("Stream copy needs pieces that fit the same container".into());
+        }
+        if copy_sig(pr, &tracks[i]) != copy_sig(j.probes[0], &tracks[0]) {
+            return Err("Stream copy needs pieces with the same codecs, size and audio".into());
+        }
+        cuts.push(cut);
+    }
+    let mut plan = cuts[0].clone();
+    plan.length = length;
+    plan.summary.length = length;
+    let sum = |f: fn(&Summary) -> Option<u64>| cuts.iter().map(|c| f(&c.summary)).sum::<Option<u64>>();
+    plan.summary.estimated_bytes = sum(|s| s.estimated_bytes);
+    plan.summary.copy_bytes = sum(|s| s.copy_bytes);
+    plan.pieces = j.pieces.to_vec();
+    plan.cuts = cuts;
+    Ok(plan)
+}
+
+fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) -> Result<Plan, String> {
+    let length = match &join {
+        Some(j) => {
+            let mut total = 0.0;
+            for (i, (pc, pr)) in j.pieces.iter().zip(j.probes).enumerate() {
+                if !(pc.start.is_finite() && pc.end.is_finite()) || pc.start < 0.0 {
+                    return Err(format!("Piece {}: invalid selection", i + 1));
+                }
+                if pr.duration > 0.0 && pc.start >= pr.duration {
+                    return Err(format!("Piece {} starts after the end of its clip", i + 1));
+                }
+                if pc.length() < 0.04 {
+                    return Err(format!("Piece {} is too short", i + 1));
+                }
+                total += pc.length();
+            }
+            total
+        }
+        None => {
+            if !(o.start.is_finite() && o.end.is_finite()) || o.start < 0.0 {
+                return Err("Invalid selection".into());
+            }
+            if p.duration > 0.0 && o.start >= p.duration {
+                return Err("The selection starts after the end of the clip".into());
+            }
+            let length = o.end - o.start;
+            if length < 0.04 {
+                return Err("Select a longer range".into());
+            }
+            length
+        }
+    };
+    let amap = match &join {
+        Some(j) => join_audio_map(j, o),
+        None => audio_mapping(p, o)?,
+    };
+    let join_ag = match (&join, &amap) {
+        (Some(j), Some(a)) => {
+            let mono = o.channels == Channels::Mono || (o.channels == Channels::Auto && a.channels == 1);
+            Some(join_audio_graph(j.pieces, &join_tracks(j, o), mono, &audio_filters(o)))
+        }
+        _ => None,
+    };
     let mut plan = Plan {
         ext: "mp4",
         length,
@@ -896,6 +1139,8 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         audio: vec![],
         muxer: vec![],
         two_pass: TwoPass::No,
+        pieces: join.as_ref().map_or_else(Vec::new, |j| j.pieces.to_vec()),
+        cuts: vec![],
     };
     let target = match o.goal {
         Goal::Size { mb } => {
@@ -909,10 +1154,17 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
     };
     plan.target_bytes = target;
     // What the selection weighs if copied as is (proportional to the file's average bitrate).
-    let copy_bytes = (p.size > 0 && p.duration > 0.0).then(|| (p.size as f64 * (length / p.duration).min(1.0)) as u64);
+    let share = |pr: &Probe, len: f64| (pr.size > 0 && pr.duration > 0.0).then(|| (pr.size as f64 * (len / pr.duration).min(1.0)) as u64);
+    let copy_bytes = match &join {
+        Some(j) => j.pieces.iter().zip(j.probes).map(|(pc, pr)| share(pr, pc.length())).sum::<Option<u64>>(),
+        None => share(p, length),
+    };
     plan.summary.copy_bytes = copy_bytes;
 
     if o.goal == Goal::Copy {
+        if let Some(j) = &join {
+            return build_copy_join(j, o, caps, length);
+        }
         let Some(v) = &p.video else { return Err("Keep original quality needs a video stream".into()) };
         let reencode_audio = amap.as_ref().is_some_and(|a| a.graph.is_some() || o.channels != Channels::Auto);
         let audio_codecs: Vec<&str> = match &amap {
@@ -985,7 +1237,7 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             }
             plan.ext = ext;
             plan.amap = Some(a.map);
-            plan.audio_graph = a.graph;
+            plan.audio_graph = join_ag.or(a.graph);
             plan.video = s(&["-vn"]);
             plan.audio = audio_encode(codec, kbps, a.channels, o.channels);
             if ext == "m4a" {
@@ -999,6 +1251,9 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             return Ok(plan);
         }
         Format::Gif => {
+            if join.is_some() {
+                return Err("GIF can't join pieces".into());
+            }
             let v = p.video.as_ref().ok_or("GIF needs a video stream")?;
             if let Some(why) = format_unavailable(Format::Gif, caps) {
                 return Err(why);
@@ -1052,6 +1307,17 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         return Err(format_unavailable(o.format, caps).unwrap_or_default());
     }
     let enc = picked.ok_or_else(|| format!("No {} encoder available", codec.label()))?;
+    if let Some(j) = &join {
+        if let Some(i) = j.probes.iter().position(|pr| pr.video.is_none()) {
+            return Err(format!("Piece {} has no video", i + 1));
+        }
+        if o.audio_codec == AudioCodec::Copy {
+            return Err("Audio can't be copied when joining pieces".into());
+        }
+        if o.crop.is_some_and(|c| c != Crop::default()) && j.probes.iter().any(|pr| pr.video.as_ref().is_some_and(|x| x.display_size() != v.display_size())) {
+            return Err("Crop needs pieces of the same size".into());
+        }
+    }
     let container = container_for(o.format, o.container)?;
     let webm = container == Container::Webm;
     let has_audio = amap.is_some();
@@ -1088,6 +1354,7 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
     if o.flip_v {
         chain.push("vflip".into());
     }
+    let pre = chain.clone();
     let src_short = disp.0.min(disp.1);
     let custom: Option<(u32, u32)> = match (o.width.filter(|x| *x > 0), o.height.filter(|x| *x > 0)) {
         (None, None) => None,
@@ -1191,24 +1458,31 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         Goal::Copy => unreachable!(),
     };
 
-    if fps + 0.01 < src_fps {
+    // A join scales every piece to `out` itself (letterboxed), so the chain stops at `pre`.
+    let joined = join.is_some();
+    if !joined && fps + 0.01 < src_fps {
         chain.push(format!("fps={}", fmt_fps(fps)));
     }
     let out = if let Some(c) = custom {
-        if c != disp {
+        if c != disp && !joined {
             chain.push(format!("scale={}:{}", c.0, c.1));
         }
         c
     } else if short < src_short {
-        chain.push(if disp.0 >= disp.1 { format!("scale=-2:{short}") } else { format!("scale={short}:-2") });
+        if !joined {
+            chain.push(if disp.0 >= disp.1 { format!("scale=-2:{short}") } else { format!("scale={short}:-2") });
+        }
         scaled(disp, short)
     } else {
-        if disp.0 % 2 == 1 || disp.1 % 2 == 1 {
+        if !joined && (disp.0 % 2 == 1 || disp.1 % 2 == 1) {
             chain.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
         }
         (disp.0 / 2 * 2, disp.1 / 2 * 2)
     };
-    if chain.is_empty() {
+    if let Some(j) = &join {
+        plan.video_graph = Some(join_video_graph(j.pieces.len(), &pre, fps, out));
+        plan.vmap = Some("[v]".into());
+    } else if chain.is_empty() {
         plan.vmap = Some("0:v:0".into());
     } else {
         plan.video_graph = Some(format!("[0:v:0]{}[v]", chain.join(",")));
@@ -1221,7 +1495,7 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             let (args, kbps) = audio_out(p, o, &a, container, plan.summary.audio_kbps.unwrap_or(128), size_goal, caps)?;
             plan.summary.audio_kbps = kbps.or(plan.summary.audio_kbps.filter(|_| size_goal));
             plan.amap = Some(a.map);
-            plan.audio_graph = a.graph;
+            plan.audio_graph = join_ag.or(a.graph);
             plan.audio = args;
         }
     }
@@ -1823,5 +2097,190 @@ mod tests {
         assert!(c.starts_with("ffmpeg -hide_banner") && c.contains("-i \"/v/my clip.mkv\"") && c.ends_with("output.mp4"), "{c}");
         let two = build(&p, &opts(0.0, 10.0, Goal::Size { mb: 5.0 }, Format::Mp4H264), &caps()).unwrap();
         assert_eq!(two.command_line(Path::new("a.mp4"), Path::new("o.mp4")).matches("ffmpeg ").count(), 2);
+    }
+
+    // ---------- joins ----------
+
+    fn piece(input: &str, start: f64, end: f64) -> Piece {
+        Piece { input: PathBuf::from(input), start, end }
+    }
+    fn join(pieces: &[Piece], probes: &[&Probe], o: &ExportOptions) -> Result<Plan, String> {
+        build_join(pieces, probes, o, &caps())
+    }
+    fn jargv(plan: &Plan) -> Vec<String> {
+        plan.argv(Path::new("ignored"), Path::new("out.mp4")).iter().map(|a| words(a)).collect()
+    }
+    fn graph_of(run: &str) -> &str {
+        run.split(" -filter_complex ").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("")
+    }
+
+    #[test]
+    fn join_of_one_file_two_pass() {
+        let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
+        let pieces = [piece("a.mp4", 1.0, 5.0), piece("a.mp4", 10.0, 15.0)];
+        let o = opts(0.0, 0.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        let plan = join(&pieces, &[&p, &p], &o).unwrap();
+        assert_eq!(plan.length, 9.0);
+        assert_eq!(plan.summary.length, 9.0);
+        assert!(plan.summary.estimated_bytes.unwrap() <= 10_000_000);
+        let runs = jargv(&plan);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[0].contains("-ss 1.000 -t 4.000 -i a.mp4 -ss 10.000 -t 5.000 -i a.mp4 -filter_complex"), "{}", runs[0]);
+        assert!(!runs[0].contains("-t 9.000"), "no output length: the concat decides it");
+        let g1 = graph_of(&runs[0]);
+        assert!(g1.contains("concat=n=2:v=1:a=0[v]") && !g1.contains("concat=n=2:v=0"), "pass 1 has no audio: {g1}");
+        let g2 = graph_of(&runs[1]);
+        assert!(g2.contains("[0:v:0]fps=30,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"), "{g2}");
+        assert!(g2.contains("[v0][v1]concat=n=2:v=1:a=0[v]") && g2.contains("[a0][a1]concat=n=2:v=0:a=1[a]"), "{g2}");
+        assert!(g2.contains("[0:a:0]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad=whole_dur=4.000,atrim=duration=4.000"), "{g2}");
+        assert!(runs[1].contains("-map [v] -map [a]") && runs[1].contains("-pass 2") && runs[1].ends_with("out.mp4"), "{}", runs[1]);
+        // The goal covers the whole: the same range as one clip gets the same bitrate.
+        let single = build(&p, &opts(0.0, 9.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
+        assert_eq!(plan.summary.video_kbps, single.summary.video_kbps);
+        assert_eq!(plan.command_line(Path::new("x"), Path::new("out.mp4")).matches("ffmpeg ").count(), 2);
+    }
+
+    #[test]
+    fn join_of_pieces_with_other_properties() {
+        let a = clip(60.0, 1920, 1080, 60.0, vec![track("aac", 2)]);
+        let mut b = clip(30.0, 1280, 720, 24.0, vec![]);
+        b.video.as_mut().unwrap().codec = "hevc".into();
+        let c = clip(20.0, 1080, 1920, 30.0, vec![track("opus", 1), track("aac", 6)]);
+        let pieces = [piece("a.mp4", 0.0, 5.0), piece("b.mkv", 2.0, 6.0), piece("c.mp4", 0.0, 3.0)];
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::High }, Format::Mp4H264);
+        o.resolution = Pick::Value(720);
+        let plan = join(&pieces, &[&a, &b, &c], &o).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height, plan.summary.fps), (Some(1280), Some(720), Some(60.0)));
+        let runs = jargv(&plan);
+        assert_eq!(runs.len(), 1);
+        let g = graph_of(&runs[0]);
+        // Every piece is brought to 1280x720 at 60 fps, letterboxed rather than stretched.
+        for i in 0..3 {
+            assert!(g.contains(&format!("[{i}:v:0]fps=60,scale=1280:720:force_original_aspect_ratio=decrease")), "{g}");
+        }
+        assert!(g.contains("[v0][v1][v2]concat=n=3:v=1:a=0[v]"), "{g}");
+        // The piece without audio is silent; the one with two tracks is mixed.
+        assert!(g.contains("anullsrc=r=48000:cl=stereo,atrim=duration=4.000,asetpts=PTS-STARTPTS[a1]"), "{g}");
+        assert!(g.contains("[2:a:0][2:a:1]amix=inputs=2:duration=longest:normalize=0,aformat"), "{g}");
+        assert!(g.contains("[a0][a1][a2]concat=n=3:v=0:a=1[a]"), "{g}");
+        assert!(runs[0].contains("-ss 2.000 -t 4.000 -i b.mkv"));
+        assert!(runs[0].contains("-crf 20"));
+        // Source resolution takes the first piece's size.
+        o.resolution = Pick::Source;
+        let src = join(&pieces, &[&a, &b, &c], &o).unwrap();
+        assert_eq!((src.summary.width, src.summary.height), (Some(1920), Some(1080)));
+    }
+
+    #[test]
+    fn join_audio_options() {
+        let a = clip(60.0, 1280, 720, 30.0, vec![track("aac", 2)]);
+        let none = clip(60.0, 1280, 720, 30.0, vec![]);
+        let pieces = [piece("a.mp4", 0.0, 5.0), piece("n.mp4", 0.0, 5.0)];
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        // No piece has audio: none in the output.
+        let silent = join(&pieces, &[&none, &none], &o).unwrap();
+        let r = jargv(&silent);
+        assert!(!r[0].contains("[a]") && r[0].contains("-an"), "{}", r[0]);
+        // The first piece has none but the second does: its audio is kept, the first is silent.
+        let late = join(&pieces, &[&none, &a], &o).unwrap();
+        assert!(graph_of(&jargv(&late)[0]).contains("anullsrc"));
+        // Nothing ticked: no audio.
+        o.audio = Some(vec![]);
+        assert!(jargv(&join(&pieces, &[&a, &a], &o).unwrap())[0].contains("-an"));
+        // Gain and loudness apply once, to the joined audio. Mono sources stay mono.
+        o.audio = None;
+        o.gain_db = 3.0;
+        o.normalize = true;
+        let g = jargv(&join(&pieces, &[&a, &a], &o).unwrap())[0].clone();
+        assert!(g.contains("concat=n=2:v=0:a=1[ac];[ac]volume=3dB,loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]"), "{g}");
+        let mono = clip(60.0, 1280, 720, 30.0, vec![track("aac", 1)]);
+        let g = jargv(&join(&pieces, &[&mono, &a], &opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264)).unwrap())[0].clone();
+        assert!(g.contains("channel_layouts=mono"), "{g}");
+        // What cannot be joined says why.
+        o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+        o.audio_codec = AudioCodec::Copy;
+        assert_eq!(join(&pieces, &[&a, &a], &o).unwrap_err(), "Audio can't be copied when joining pieces");
+        o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Gif);
+        assert_eq!(join(&pieces, &[&a, &a], &o).unwrap_err(), "GIF can't join pieces");
+        // Audio only.
+        o = opts(0.0, 0.0, Goal::Size { mb: 2.0 }, Format::Mp3);
+        let m = join(&pieces, &[&a, &a], &o).unwrap();
+        let r = jargv(&m);
+        assert_eq!((m.ext, r.len()), ("mp3", 1));
+        assert!(r[0].contains("-vn") && !r[0].contains("[v]") && r[0].contains("concat=n=2:v=0:a=1[a]"), "{}", r[0]);
+    }
+
+    #[test]
+    fn join_rate_modes() {
+        let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
+        let pieces = [piece("a.mp4", 0.0, 5.0), piece("a.mp4", 20.0, 25.0)];
+        let run = |goal: Goal, f: Format| jargv(&join(&pieces, &[&p, &p], &opts(0.0, 0.0, goal, f)).unwrap());
+        assert!(run(Goal::Quality { level: Level::Medium }, Format::Mp4H264)[0].contains("-crf 23"));
+        assert!(run(Goal::Crf { value: 18 }, Format::Mp4H265)[0].contains("-crf 18"));
+        assert!(run(Goal::Bitrate { kbps: 4000 }, Format::Mp4H264).len() == 2);
+        assert!(run(Goal::Bitrate { kbps: 4000 }, Format::Mp4H264)[1].contains("-b:v 4000k"));
+        let vp9 = run(Goal::Size { mb: 5.0 }, Format::WebmVp9);
+        assert_eq!(vp9.len(), 2);
+        assert!(vp9[1].contains("libvpx-vp9") && vp9[1].contains("libopus"), "{}", vp9[1]);
+        let one = run(Goal::Size { mb: 5.0 }, Format::Mp4Av1);
+        assert_eq!(one.len(), 1);
+        // A target that cannot hold the whole length is refused.
+        let e = join(&pieces, &[&p, &p], &opts(0.0, 0.0, Goal::Size { mb: 0.05 }, Format::Mp4H264)).unwrap_err();
+        assert!(e.contains("too small for 0:10"), "{e}");
+        // Crop applies to each piece; pieces of another size can't share it.
+        let mut o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.crop = Some(Crop { left: 100, ..Crop::default() });
+        assert!(graph_of(&jargv(&join(&pieces, &[&p, &p], &o).unwrap())[0]).contains("[1:v:0]crop=1820:1080:100:0,fps=30"));
+        let small = clip(60.0, 640, 360, 30.0, vec![]);
+        assert_eq!(join(&pieces, &[&p, &small], &o).unwrap_err(), "Crop needs pieces of the same size");
+    }
+
+    #[test]
+    fn join_checks_every_piece() {
+        let p = clip(10.0, 1280, 720, 30.0, vec![]);
+        let o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        assert!(join(&[], &[], &o).is_err());
+        let e = join(&[piece("a", 0.0, 2.0), piece("b", 12.0, 15.0)], &[&p, &p], &o).unwrap_err();
+        assert_eq!(e, "Piece 2 starts after the end of its clip");
+        let e = join(&[piece("a", 0.0, 2.0), piece("b", 3.0, 3.01)], &[&p, &p], &o).unwrap_err();
+        assert_eq!(e, "Piece 2 is too short");
+        // One piece is a plain export.
+        let one = join(&[piece("a", 1.0, 4.0)], &[&p], &o).unwrap();
+        assert_eq!(one, build(&p, &opts(1.0, 4.0, o.goal, o.format), &caps()).unwrap());
+    }
+
+    #[test]
+    fn copy_join_cuts_then_concatenates() {
+        let p = clip(60.0, 1920, 1080, 30.0, vec![track("aac", 2)]);
+        let pieces = [piece("a.mp4", 1.0, 5.0), piece("a.mp4", 10.0, 15.0), piece("b.mp4", 0.0, 2.0)];
+        let o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+        let plan = join(&pieces, &[&p, &p, &p], &o).unwrap();
+        assert!(plan.is_copy_join());
+        assert_eq!((plan.length, plan.ext, plan.cut_length(1)), (11.0, "mp4", 5.0));
+        assert_eq!(plan.summary.action, "Stream copy");
+        assert_eq!(plan.concat_list(), "file 'snip-cut-0.mp4'\nfile 'snip-cut-1.mp4'\nfile 'snip-cut-2.mp4'\n");
+        let runs = jargv(&plan);
+        assert_eq!(runs.len(), 4);
+        assert!(runs[0].contains("-ss 1.000 -i a.mp4 -t 4.000") && runs[0].contains("-c:v copy") && runs[0].ends_with("snip-cut-0.mp4"), "{}", runs[0]);
+        assert!(runs[2].contains("-i b.mp4") && !runs[2].contains("-ss"));
+        assert!(runs[3].contains("-f concat -safe 0 -i snip-cuts.txt -c copy -movflags +faststart") && runs[3].ends_with("out.mp4"), "{}", runs[3]);
+        // Different codecs or sizes can't be concatenated without re-encoding.
+        let other = clip(60.0, 1280, 720, 30.0, vec![track("aac", 2)]);
+        let e = join(&pieces, &[&p, &other, &p], &o).unwrap_err();
+        assert_eq!(e, "Stream copy needs pieces with the same codecs, size and audio");
+        let mut hevc = p.clone();
+        hevc.video.as_mut().unwrap().codec = "hevc".into();
+        assert!(join(&pieces, &[&p, &hevc, &p], &o).is_err());
+    }
+
+    #[test]
+    fn numbered_outputs_never_overwrite() {
+        use std::collections::HashSet;
+        assert_eq!(crate::export::numbered_stem("clip", 3), "clip-3");
+        let taken: HashSet<PathBuf> = [PathBuf::from("/o/clip-1.mp4"), PathBuf::from("/o/clip-2.mp4"), PathBuf::from("/o/clip-2-2.mp4")].into();
+        let name = |n| unique_path(Path::new("/o"), &crate::export::numbered_stem("clip", n), "mp4", |p| taken.contains(p));
+        assert_eq!(name(1), PathBuf::from("/o/clip-1-2.mp4"));
+        assert_eq!(name(2), PathBuf::from("/o/clip-2-3.mp4"));
+        assert_eq!(name(3), PathBuf::from("/o/clip-3.mp4"));
     }
 }

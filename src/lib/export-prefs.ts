@@ -122,13 +122,14 @@ export function framedSize(probe: Probe | null | undefined, s: ExportSettings): 
 
 export const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 
-export function summaryText(s: PlanPreview["summary"] | undefined, goalKind: ExportSettings["goal"]["kind"], copy: boolean, gif: boolean): string {
+export function summaryText(s: PlanPreview["summary"] | undefined, goalKind: ExportSettings["goal"]["kind"], copy: boolean, gif: boolean, estimate?: string | null): string {
   if (!s) return "";
   const dims = s.width && s.height ? `${s.width}×${s.height}` : null;
   const fps = s.fps ? `${Math.round(s.fps * 100) / 100} fps` : null;
-  const est = s.estimatedBytes != null ? `≈ ${formatMB(s.estimatedBytes)}` : null;
+  const est = estimate ?? (s.estimatedBytes != null ? `≈ ${formatMB(s.estimatedBytes)}` : null);
   const rate = s.videoKbps != null ? formatBitrate(s.videoKbps + (s.audioKbps ?? 0)) : s.audioKbps != null && !dims ? `${s.audioKbps} kbps` : null;
   const encoder = s.encoder !== "CPU" && s.encoder ? s.encoder : null;
-  const parts = copy ? [dims, fps, est, "stream copy"] : gif ? [dims, fps] : [dims, fps, goalKind === "size" || goalKind === "bitrate" ? rate : null, est, encoder];
+  const showRate = (goalKind === "size" || goalKind === "bitrate") && !estimate;
+  const parts = copy ? [dims, fps, est, "stream copy"] : gif ? [dims, fps] : [dims, fps, showRate ? rate : null, est, encoder];
   return parts.filter(Boolean).join(" · ");
 }

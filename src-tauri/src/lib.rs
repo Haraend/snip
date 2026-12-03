@@ -12,7 +12,7 @@ mod tools;
 #[cfg(test)]
 mod e2e;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -618,15 +618,56 @@ async fn probe_for(state: &AppState, path: &Path) -> Res<Probe> {
     Ok(p)
 }
 
+fn preview_of(r: Result<plan::Plan, String>, input: &Path) -> PlanPreview {
+    match r {
+        Ok(p) => PlanPreview { ext: Some(p.ext), command: Some(p.command_line(input, Path::new(&format!("output.{}", p.ext)))), summary: Some(p.summary), error: None },
+        Err(e) => PlanPreview { summary: None, ext: None, command: None, error: Some(e) },
+    }
+}
+
 /// What an export with these options would do (no work done).
 #[tauri::command]
 async fn plan_export(state: State<'_, AppState>, path: String, options: ExportOptions) -> Res<PlanPreview> {
     let probe = probe_for(&state, Path::new(&path)).await?;
     let caps = lock(&state.caps).clone();
-    Ok(match plan::build(&probe, &options, &caps) {
-        Ok(p) => PlanPreview { ext: Some(p.ext), command: Some(p.command_line(Path::new(&path), Path::new(&format!("output.{}", p.ext)))), summary: Some(p.summary), error: None },
-        Err(e) => PlanPreview { summary: None, ext: None, command: None, error: Some(e) },
-    })
+    Ok(preview_of(plan::build(&probe, &options, &caps), Path::new(&path)))
+}
+
+/// A range of the open file, in seconds.
+#[derive(Deserialize, Clone, Copy)]
+struct Span {
+    start: f64,
+    end: f64,
+}
+
+/// What one output per range of `path` would do: one preview per range.
+#[tauri::command]
+async fn plan_segments(state: State<'_, AppState>, path: String, ranges: Vec<Span>, options: ExportOptions) -> Res<Vec<PlanPreview>> {
+    let probe = probe_for(&state, Path::new(&path)).await?;
+    let caps = lock(&state.caps).clone();
+    Ok(ranges
+        .iter()
+        .map(|r| preview_of(plan::build(&probe, &ExportOptions { start: r.start, end: r.end, ..options.clone() }, &caps), Path::new(&path)))
+        .collect())
+}
+
+async fn probes_for(state: &AppState, pieces: &[plan::Piece]) -> Res<Vec<Probe>> {
+    let mut v = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        v.push(probe_for(state, &p.input).await?);
+    }
+    Ok(v)
+}
+
+/// What joining `pieces` into one output would do (no work done). The pieces may come from
+/// different files.
+#[tauri::command]
+async fn plan_join(state: State<'_, AppState>, pieces: Vec<plan::Piece>, options: ExportOptions) -> Res<PlanPreview> {
+    let probes = probes_for(&state, &pieces).await?;
+    let caps = lock(&state.caps).clone();
+    let refs: Vec<&Probe> = probes.iter().collect();
+    let input = pieces.first().map(|p| p.input.clone()).unwrap_or_default();
+    Ok(preview_of(plan::build_join(&pieces, &refs, &options, &caps), &input))
 }
 
 #[derive(Serialize, Clone)]
@@ -636,8 +677,9 @@ struct ExportEvent {
     state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<export::ExportProgress>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    outcome: Option<export::Outcome>,
+    /// Every file made so far (all of them when done; the ones before a failure or cancel).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outcomes: Vec<export::Outcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -647,56 +689,108 @@ struct ExportEvent {
 
 impl ExportEvent {
     fn new(id: &str, state: &'static str) -> Self {
-        ExportEvent { id: id.into(), state, progress: None, outcome: None, error: None, log: None, copied: false }
+        ExportEvent { id: id.into(), state, progress: None, outcomes: vec![], error: None, log: None, copied: false }
     }
 }
 
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
-#[tauri::command]
-async fn start_export(app: AppHandle, state: State<'_, AppState>, path: String, options: ExportOptions, name: String) -> Res<String> {
-    let t = ffmpeg_tools(&state)?;
-    let input = PathBuf::from(&path);
-    let probe = probe_for(&state, &input).await?;
+/// One export job: a file, a join of pieces, or one file per range.
+enum Job {
+    One { path: PathBuf, probe: Probe },
+    Join { pieces: Vec<plan::Piece>, probes: Vec<Probe> },
+    Each { path: PathBuf, probe: Probe, ranges: Vec<Span> },
+}
+
+async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptions, name: String) -> Res<String> {
+    let t = ffmpeg_tools(state)?;
     let caps = lock(&state.caps).clone();
-    let preview = plan::build(&probe, &options, &caps)?;
+    // Plan everything now so a bad option fails before any work starts.
+    let ext = match &job {
+        Job::One { probe, .. } => plan::build(probe, &options, &caps)?.ext,
+        Job::Join { pieces, probes } => plan::build_join(pieces, &probes.iter().collect::<Vec<_>>(), &options, &caps)?.ext,
+        Job::Each { probe, ranges, .. } => {
+            let mut ext = "mp4";
+            for (i, r) in ranges.iter().enumerate() {
+                let o = ExportOptions { start: r.start, end: r.end, ..options.clone() };
+                ext = plan::build(probe, &o, &caps).map_err(|e| format!("File {}: {e}", i + 1))?.ext;
+            }
+            ext
+        }
+    };
     let settings = lock(&state.settings).clone();
     let out_dir = settings.export_dir(state.videos_dir.as_deref(), &state.data_dir);
-    let stem = plan::sanitize_stem(&name, preview.ext);
+    let stem = plan::sanitize_stem(&name, ext);
     let id = format!("job{}", NEXT_JOB.fetch_add(1, Ordering::Relaxed));
     let work = state.cache.work_dir().join(&id);
     let (tx, rx) = watch::channel(false);
     lock(&state.exports).insert(id.clone(), tx);
-    let job = id.clone();
+    let job_id = id.clone();
     tauri::async_runtime::spawn(async move {
         let emit = |e: ExportEvent| {
             let _ = app.emit("export", e);
         };
-        emit(ExportEvent::new(&job, "running"));
+        emit(ExportEvent::new(&job_id, "running"));
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut on = |p: export::ExportProgress| {
             if last.elapsed() >= Duration::from_millis(100) {
                 last = Instant::now();
-                emit(ExportEvent { progress: Some(p), ..ExportEvent::new(&job, "running") });
+                emit(ExportEvent { progress: Some(p), ..ExportEvent::new(&job_id, "running") });
             }
         };
-        let r = export::run(&t.ffmpeg, &caps, &input, &probe, &options, &out_dir, &stem, &work, rx, &mut on).await;
-        if let Some(state) = app.try_state::<AppState>() {
-            lock(&state.exports).remove(&job);
-        }
-        emit(match r {
-            Ok(o) => {
-                let _ = app.asset_protocol_scope().allow_directory(&out_dir, false);
-                let copied = settings.copy_on_finish && copy_on_main(&app, o.output.clone()).await.is_ok();
-                ExportEvent { outcome: Some(o), copied, ..ExportEvent::new(&job, "done") }
+        let (outcomes, stopped, count) = match &job {
+            Job::One { path, probe } => match export::run(&t.ffmpeg, &caps, path, probe, &options, &out_dir, &stem, &work, rx, &mut on).await {
+                Ok(o) => (vec![o], None, 1),
+                Err(e) => (vec![], Some((0, e)), 1),
+            },
+            Job::Join { pieces, probes } => match export::run_join(&t.ffmpeg, &caps, pieces, probes, &options, &out_dir, &stem, &work, rx, &mut on).await {
+                Ok(o) => (vec![o], None, 1),
+                Err(e) => (vec![], Some((0, e)), 1),
+            },
+            Job::Each { path, probe, ranges } => {
+                let list: Vec<(f64, f64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+                let r = export::run_batch(&t.ffmpeg, &caps, path, probe, &options, &list, &out_dir, &stem, &work, rx, &mut on).await;
+                (r.outcomes, r.stopped, list.len())
             }
-            Err(RunError::Cancelled) => ExportEvent::new(&job, "cancelled"),
-            Err(RunError::Failed { message, log }) => {
-                ExportEvent { error: Some(message), log: (!log.is_empty()).then_some(log), ..ExportEvent::new(&job, "failed") }
+        };
+        if let Some(state) = app.try_state::<AppState>() {
+            lock(&state.exports).remove(&job_id);
+        }
+        let _ = app.asset_protocol_scope().allow_directory(&out_dir, false);
+        emit(match stopped {
+            None => {
+                let paths: Vec<PathBuf> = outcomes.iter().map(|o| o.output.clone()).collect();
+                let copied = settings.copy_on_finish && copy_on_main(&app, paths).await.is_ok();
+                ExportEvent { outcomes, copied, ..ExportEvent::new(&job_id, "done") }
+            }
+            Some((_, RunError::Cancelled)) => ExportEvent { outcomes, ..ExportEvent::new(&job_id, "cancelled") },
+            Some((i, RunError::Failed { message, log })) => {
+                let error = if count > 1 { format!("File {} of {count}: {message}", i + 1) } else { message };
+                ExportEvent { outcomes, error: Some(error), log: (!log.is_empty()).then_some(log), ..ExportEvent::new(&job_id, "failed") }
             }
         });
     });
     Ok(id)
+}
+
+#[tauri::command]
+async fn start_export(app: AppHandle, state: State<'_, AppState>, path: String, options: ExportOptions, name: String) -> Res<String> {
+    let probe = probe_for(&state, Path::new(&path)).await?;
+    launch(app, &state, Job::One { path: PathBuf::from(path), probe }, options, name).await
+}
+
+/// Join `pieces` (of one or more files) into one output.
+#[tauri::command]
+async fn start_join(app: AppHandle, state: State<'_, AppState>, pieces: Vec<plan::Piece>, options: ExportOptions, name: String) -> Res<String> {
+    let probes = probes_for(&state, &pieces).await?;
+    launch(app, &state, Job::Join { pieces, probes }, options, name).await
+}
+
+/// One output per range of `path`, named `<name>-1`, `<name>-2`, …
+#[tauri::command]
+async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, options: ExportOptions, name: String) -> Res<String> {
+    let probe = probe_for(&state, Path::new(&path)).await?;
+    launch(app, &state, Job::Each { path: PathBuf::from(path), probe, ranges }, options, name).await
 }
 
 #[tauri::command]
@@ -709,10 +803,10 @@ fn cancel_export(state: State<'_, AppState>, id: String) {
 // ---------- files ----------
 
 /// Clipboard access runs on the main thread (required by macOS' pasteboard, harmless elsewhere).
-async fn copy_on_main(app: &AppHandle, path: PathBuf) -> Result<(), String> {
+async fn copy_on_main(app: &AppHandle, paths: Vec<PathBuf>) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
-        let _ = tx.send(clip::copy_file(&path));
+        let _ = tx.send(clip::copy_files(&paths));
     })
     .map_err(|e| e.to_string())?;
     rx.await.map_err(|e| e.to_string())?
@@ -720,7 +814,13 @@ async fn copy_on_main(app: &AppHandle, path: PathBuf) -> Result<(), String> {
 
 #[tauri::command]
 async fn copy_file(app: AppHandle, path: String) -> Res<()> {
-    copy_on_main(&app, PathBuf::from(path)).await.map_err(AppError::from)
+    copy_on_main(&app, vec![PathBuf::from(path)]).await.map_err(AppError::from)
+}
+
+/// Every file on the clipboard at once.
+#[tauri::command]
+async fn copy_files(app: AppHandle, paths: Vec<String>) -> Res<()> {
+    copy_on_main(&app, paths.into_iter().map(PathBuf::from).collect()).await.map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -805,9 +905,14 @@ pub fn run() {
             live_source,
             filmstrip,
             plan_export,
+            plan_segments,
+            plan_join,
             start_export,
+            start_join,
+            start_segments,
             cancel_export,
             copy_file,
+            copy_files,
             reveal,
             open_path,
             trash_file,

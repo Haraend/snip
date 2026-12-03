@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use tokio::sync::watch;
 
 use crate::export::{self, ExportProgress, Outcome};
-use crate::plan::{Caps, ExportOptions, Format, Goal, Level, Pick};
+use crate::plan::{self, Caps, ExportOptions, Format, Goal, Level, Pick};
 use crate::probe::{self, Probe};
 use crate::proc::{self, RunError};
 use crate::tools::{self, Tools};
@@ -484,4 +484,255 @@ async fn thumbnails_and_hw_probe() {
     // Test encodes must not hang; on a machine without GPUs none pass.
     let hw = tools::working_hw_encoders(&t).await;
     eprintln!("working hardware encoders: {hw:?}");
+}
+
+// ---------- segments and joins ----------
+
+struct JoinFixture {
+    dir: PathBuf,
+    /// 12 s, 640x360 @ 30 fps, a keyframe every second: red, green, blue for 4 s each; tones
+    /// 440, 880, 1760 Hz; stereo.
+    colors: PathBuf,
+    /// 3 s, 320x240 @ 15 fps, yellow, no audio.
+    yellow: PathBuf,
+}
+
+fn join_fixture(t: &Tools) -> &'static JoinFixture {
+    static F: OnceLock<JoinFixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("snip-test-join-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = JoinFixture { colors: dir.join("colors.mp4"), yellow: dir.join("yellow.mkv"), dir };
+        let mut args: Vec<String> = Vec::new();
+        for c in ["red", "green", "blue"] {
+            args.extend(["-f", "lavfi", "-i"].map(String::from));
+            args.push(format!("color={c}:size=640x360:rate=30:duration=4"));
+        }
+        for hz in [440, 880, 1760] {
+            args.extend(["-f", "lavfi", "-i"].map(String::from));
+            args.push(format!("sine=frequency={hz}:sample_rate=48000:duration=4"));
+        }
+        args.extend(["-filter_complex", "[0:v][3:a][1:v][4:a][2:v][5:a]concat=n=3:v=1:a=1[v][a]", "-map", "[v]", "-map", "[a]"].map(String::from));
+        args.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-c:a", "aac", "-ac", "2"].map(String::from));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        ff(&t.ffmpeg, &refs, &f.colors);
+        ff(&t.ffmpeg, &["-f", "lavfi", "-i", "color=yellow:size=320x240:rate=15:duration=3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"], &f.yellow);
+        f
+    })
+}
+
+/// RGB of the centre of the frame at `t`, or of a spot on the left edge.
+fn pixel_at(ffmpeg: &Path, file: &Path, t: f64, edge: bool) -> [u8; 3] {
+    let crop = if edge { "crop=4:4:0:(ih-4)/2" } else { "crop=16:16:(iw-16)/2:(ih-16)/2" };
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", &t.to_string(), "-i"])
+        .arg(file)
+        .args(["-frames:v", "1", "-vf", &format!("{crop},scale=1:1"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .unwrap();
+    assert!(out.stdout.len() >= 3, "no frame at {t} s in {}", file.display());
+    [out.stdout[0], out.stdout[1], out.stdout[2]]
+}
+
+/// The dominant channel: 0 red, 1 green, 2 blue; yellow is 3.
+fn hue(p: [u8; 3]) -> usize {
+    let [r, g, b] = p.map(|x| x as i32);
+    match (r > 150, g > 150, b > 150) {
+        (true, true, false) => 3,
+        _ if r > g + 80 && r > b + 80 => 0,
+        _ if g > r + 80 && g > b + 80 => 1,
+        _ if b > r + 80 && b > g + 80 => 2,
+        _ => 9,
+    }
+}
+
+async fn join_setup() -> Option<(Tools, Caps, &'static JoinFixture)> {
+    let (t, caps, _) = setup().await?;
+    let f = join_fixture(&t);
+    Some((t, caps, f))
+}
+
+fn piece(input: &Path, start: f64, end: f64) -> plan::Piece {
+    plan::Piece { input: input.to_path_buf(), start, end }
+}
+
+
+#[tokio::test]
+async fn three_segments_make_three_files_each_under_the_goal() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probe = probe::probe(&t.ffprobe, &f.colors).await.unwrap();
+    let out_dir = f.dir.join("each");
+    let work = f.dir.join("work-each");
+    let o = opts(0.0, 0.0, Goal::Size { mb: 0.15 }, Format::Mp4H264);
+    let ranges = [(0.5, 3.5), (4.5, 7.5), (8.5, 11.5)];
+    let (_tx, rx) = watch::channel(false);
+    let mut events: Vec<ExportProgress> = Vec::new();
+    // A file from an earlier run is never overwritten.
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("take-2.mp4"), b"old").unwrap();
+    let r = export::run_batch(&t.ffmpeg, &caps, &f.colors, &probe, &o, &ranges, &out_dir, "take", &work, rx, &mut |p| events.push(p)).await;
+    assert!(r.stopped.is_none());
+    assert_eq!(r.outcomes.len(), 3);
+    assert!(!work.exists(), "work dir left behind");
+    let names: Vec<String> = r.outcomes.iter().map(|o| o.output.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["take-1.mp4", "take-2-2.mp4", "take-3.mp4"]);
+    assert_eq!(std::fs::read(out_dir.join("take-2.mp4")).unwrap(), b"old");
+    for (i, out) in r.outcomes.iter().enumerate() {
+        assert!(out.size <= 150_000, "file {} is {} bytes", i + 1, out.size);
+        let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+        assert!((p.duration - 3.0).abs() < 0.15, "file {}: {}", i + 1, p.duration);
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 1.0, false)), i, "file {} has the wrong colour", i + 1);
+    }
+    assert!(events.iter().all(|e| e.items == 3) && events.iter().map(|e| e.item).max() == Some(3));
+    assert!(events.windows(2).all(|w| w[0].item <= w[1].item));
+}
+
+#[tokio::test]
+async fn a_failing_segment_keeps_the_files_before_it() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probe = probe::probe(&t.ffprobe, &f.colors).await.unwrap();
+    let out_dir = f.dir.join("fail");
+    let work = f.dir.join("work-fail");
+    let o = opts(0.0, 0.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+    let (_tx, rx) = watch::channel(false);
+    let r = export::run_batch(&t.ffmpeg, &caps, &f.colors, &probe, &o, &[(0.0, 2.0), (30.0, 32.0), (3.0, 4.0)], &out_dir, "x", &work, rx, &mut |_| {}).await;
+    assert_eq!(r.outcomes.len(), 1);
+    let (i, e) = r.stopped.unwrap();
+    assert_eq!(i, 1);
+    assert!(matches!(e, RunError::Failed { .. }));
+    assert!(r.outcomes[0].output.is_file() && !work.exists());
+}
+
+#[tokio::test]
+async fn joined_segments_are_one_file_in_order() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probes = vec![probe::probe(&t.ffprobe, &f.colors).await.unwrap(); 3];
+    let out_dir = f.dir.join("one");
+    let work = f.dir.join("work-one");
+    // Time order is the list order: blue comes last because it is last in the recording.
+    let pieces = [piece(&f.colors, 1.0, 3.0), piece(&f.colors, 5.0, 7.0), piece(&f.colors, 9.0, 11.0)];
+    let o = opts(0.0, 0.0, Goal::Size { mb: 0.3 }, Format::Mp4H264);
+    let (_tx, rx) = watch::channel(false);
+    let mut events = Vec::new();
+    let out = export::run_join(&t.ffmpeg, &caps, &pieces, &probes, &o, &out_dir, "joined", &work, rx, &mut |p| events.push(p)).await.unwrap();
+    assert!(!work.exists());
+    assert!(out.size <= 300_000, "{}", out.size);
+    let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+    assert!((p.duration - 6.0).abs() < 0.2, "{}", p.duration);
+    assert_eq!(p.audio.len(), 1);
+    let v = p.video.unwrap();
+    assert_eq!((v.width, v.height), (640, 360));
+    for (t_at, want) in [(0.5, 0), (1.5, 0), (2.5, 1), (3.5, 1), (4.5, 2), (5.5, 2)] {
+        assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, t_at, false)), want, "at {t_at} s");
+    }
+    assert!(events.iter().any(|e| e.stage == "Analyzing") && events.iter().any(|e| e.stage == "Encoding"));
+    // The tones follow the same order: 440 Hz has more zero crossings per second than 0 but fewer than 1760 Hz.
+    let tone = |from: f64| {
+        let o = std::process::Command::new(&t.ffmpeg)
+            .args(["-v", "error", "-ss", &from.to_string(), "-t", "1", "-i"])
+            .arg(&out.output)
+            .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        let s: Vec<i16> = o.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+        s.windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count()
+    };
+    let (a, b, c) = (tone(0.5), tone(2.5), tone(4.5));
+    assert!(a < b && b < c, "tone order {a} {b} {c}");
+}
+
+#[tokio::test]
+async fn joining_pieces_of_two_files_with_different_size_and_fps() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let (colors, yellow) = (probe::probe(&t.ffprobe, &f.colors).await.unwrap(), probe::probe(&t.ffprobe, &f.yellow).await.unwrap());
+    let out_dir = f.dir.join("mixed");
+    let work = f.dir.join("work-mixed");
+    let pieces = [piece(&f.colors, 4.5, 6.5), piece(&f.yellow, 0.5, 2.5), piece(&f.colors, 8.5, 9.5)];
+    let probes = [colors.clone(), yellow, colors];
+    let o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    let (_tx, rx) = watch::channel(false);
+    let out = export::run_join(&t.ffmpeg, &caps, &pieces, &probes, &o, &out_dir, "mix", &work, rx, &mut |_| {}).await.unwrap();
+    let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+    let v = p.video.unwrap();
+    assert_eq!((v.width, v.height), (640, 360), "the first piece sets the size");
+    assert!((v.fps - 30.0).abs() < 0.01, "{}", v.fps);
+    assert!((p.duration - 5.0).abs() < 0.25, "{}", p.duration);
+    assert_eq!(p.audio.len(), 1, "silence stands in for the piece without audio");
+    assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 1.0, false)), 1);
+    assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 3.0, false)), 3);
+    assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 4.5, false)), 2);
+    // 320x240 in 640x360 keeps its 4:3 shape: black bars at the sides, not a stretch.
+    let bar = pixel_at(&t.ffmpeg, &out.output, 3.0, true);
+    assert!(bar.iter().all(|c| *c < 40), "left edge should be black: {bar:?}");
+}
+
+#[tokio::test]
+async fn stream_copy_join_concatenates_without_reencoding() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probes = vec![probe::probe(&t.ffprobe, &f.colors).await.unwrap(); 2];
+    let out_dir = f.dir.join("copyjoin");
+    let work = f.dir.join("work-copyjoin");
+    let pieces = [piece(&f.colors, 1.0, 3.0), piece(&f.colors, 9.0, 11.0)];
+    let o = opts(0.0, 0.0, Goal::Copy, Format::Mp4H264);
+    let (_tx, rx) = watch::channel(false);
+    let mut events = Vec::new();
+    let out = export::run_join(&t.ffmpeg, &caps, &pieces, &probes, &o, &out_dir, "copyjoin", &work, rx, &mut |p| events.push(p)).await.unwrap();
+    assert!(!work.exists(), "temp cuts left behind");
+    assert!(out.output.extension().is_some_and(|e| e == "mp4"));
+    let p = probe::probe(&t.ffprobe, &out.output).await.unwrap();
+    assert_eq!(p.video.as_ref().unwrap().codec, "h264");
+    assert!((p.duration - 4.0).abs() < 0.6, "{}", p.duration);
+    assert_eq!(p.audio.len(), 1);
+    assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 0.5, false)), 0);
+    assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 3.5, false)), 2);
+    assert!(events.iter().any(|e| e.stage == "Copying") && events.iter().any(|e| e.stage == "Joining"));
+    assert!(events.windows(2).all(|w| w[0].percent <= w[1].percent + 1e-9), "progress went backwards");
+    // Pieces that can't be concatenated as they are are refused up front.
+    let probes = vec![probes[0].clone(), probe::probe(&t.ffprobe, &f.yellow).await.unwrap()];
+    let (_tx, rx) = watch::channel(false);
+    let r = export::run_join(&t.ffmpeg, &caps, &[piece(&f.colors, 0.0, 1.0), piece(&f.yellow, 0.0, 1.0)], &probes, &o, &out_dir, "no", &work, rx, &mut |_| {}).await;
+    assert!(matches!(r, Err(RunError::Failed { .. })));
+}
+
+#[tokio::test]
+async fn cancelling_a_join_or_a_batch_cleans_up() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let probe = probe::probe(&t.ffprobe, &f.colors).await.unwrap();
+    let probes = vec![probe.clone(); 2];
+    let pieces = [piece(&f.colors, 0.0, 5.0), piece(&f.colors, 6.0, 11.0)];
+    for (name, goal) in [("join", Goal::Size { mb: 0.5 }), ("copyjoin", Goal::Copy)] {
+        let out_dir = f.dir.join(format!("cancel-{name}"));
+        let work = f.dir.join(format!("work-cancel-{name}"));
+        let (tx, rx) = watch::channel(false);
+        let mut o = opts(0.0, 0.0, goal, Format::Mp4H264);
+        o.resolution = Pick::Source;
+        o.fps = Pick::Source;
+        let mut first = true;
+        let r = export::run_join(&t.ffmpeg, &caps, &pieces, &probes, &o, &out_dir, "x", &work, rx, &mut |_| {
+            if first {
+                first = false;
+                let _ = tx.send(true);
+            }
+        })
+        .await;
+        assert_eq!(r.unwrap_err(), RunError::Cancelled, "{name}");
+        assert!(!work.exists(), "{name}: temp files left behind");
+        assert!(std::fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0) == 0, "{name}: partial output left behind");
+    }
+    // A batch cancelled in its second file keeps the first and leaves nothing partial.
+    let out_dir = f.dir.join("cancel-batch");
+    let work = f.dir.join("work-cancel-batch");
+    let (tx, rx) = watch::channel(false);
+    let o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    let r = export::run_batch(&t.ffmpeg, &caps, &f.colors, &probe, &o, &[(0.0, 1.0), (2.0, 11.0), (4.0, 5.0)], &out_dir, "b", &work, rx, &mut |p| {
+        if p.item == 2 {
+            let _ = tx.send(true);
+        }
+    })
+    .await;
+    assert_eq!(r.outcomes.len(), 1);
+    assert!(matches!(r.stopped, Some((1, RunError::Cancelled))));
+    assert!(!work.exists());
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
 }

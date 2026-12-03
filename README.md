@@ -7,6 +7,7 @@ A video player that trims and compresses clips: open a clip, set in and out, Exp
 - **Sidebar**: pinned folders (the OS Videos folder by default), the folder of a file you opened (pin it with one click), and **Exports**.
 - **Clip list**: a folder tree for the selected location. Subfolders come first and expand in place, to any depth; each shows how many clips it holds, and expanded folders are remembered per location. Clips show thumbnail, duration, size and date. Sort by date modified (default), date created, name (natural, case-insensitive), size or length, ascending or descending; the choice is saved. The filter box searches the whole location (up to 8 levels deep, 500 matches) and lists matches with their folder. Up/Down move, Right/Left expand and collapse, Enter opens. Thumbnails and durations are made in the background (a few at a time) for expanded folders only and cached by path + modified time + size. The list is virtualised. Hidden folders and symlinked or junctioned folders are skipped.
 - **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s.
+- **Segments**: a video holds a list of segments (ranges, in time order, never overlapping), one of them active. The timeline draws all of them; the active one has the handles. With two or more, a strip under the timeline lists them (number, start–end, length, remove). Add one at the playhead (inside a segment it splits that one), delete the active one (never the last), step to the previous or next, or click one on the timeline. Opening another file resets to one full-length segment.
 - **Export**: a strip under the timeline with preset, goal, format, resolution, frame rate and audio tracks, a gear button for all export settings, and a live summary (`1280×720 · 60 fps · 3.8 Mbps · ≈ 9.6 MB`).
 - **After an export** the file is copied to the clipboard unless that is turned off in Settings (CF_HDROP on Windows, file URL on macOS, `text/uri-list` + `x-special/gnome-copied-files` on X11). The result row has Copy file, Show in folder and Open.
 
@@ -20,12 +21,17 @@ Files open from a command-line argument (which is what a double-click does), a s
 | J / L | Back / forward 5 s |
 | ← / → | Back / forward 1 s (Shift: 5 s) |
 | , / . | Previous / next frame |
-| I / O | Set in / out at the playhead |
+| I / O | Set in / out of the active segment at the playhead |
 | Shift+I / Shift+O | Jump to in / out |
-| P | Play the selection on a loop |
+| P | Play the active segment on a loop |
+| N | Add a segment at the playhead |
+| Delete, Backspace | Delete the active segment |
+| [ / ] | Previous / next segment (the playhead goes to its start) |
 | M | Mute |
 | Ctrl/Cmd+O | Open a file |
 | Ctrl/Cmd+E | Export |
+| Ctrl/Cmd+J | Separate files / one file (two or more segments) |
+| Ctrl/Cmd+Shift+C | Copy all files of the last export |
 | ? | Shortcut list |
 
 Shortcuts are ignored while a text field has focus.
@@ -40,6 +46,8 @@ Shortcuts are ignored while a text field has focus.
 - **Formats**: MP4 H.264 (default), MP4 H.265, MP4 AV1 (SVT-AV1), WebM VP9, GIF (palette per clip, 480 px / 15 fps by default), MP3, M4A. A format whose encoder is missing from the ffmpeg build is disabled.
 - **Audio tracks**: one checkbox per track in the bar and in the dialog; the menu stays open until you click outside it or press Escape. Default is all tracks. Two or more are mixed, one is copied when the codec fits the container, none means no audio.
 - **GPU**: NVENC, AMF, Quick Sync or VideoToolbox are used for H.264/H.265 when the encoder is in the build *and* a test encode succeeds. If a GPU encode fails mid-job, Snip redoes it on the CPU. GPU encoders run one pass. The GPU can be turned off in Settings.
+- **Several segments**: *Separate files* (default) makes one output per segment, one after another as a single cancellable job (`2 / 5` and the current file's percent). They are named `<name>-1`, `<name>-2`, … and never overwrite; the size goal applies to each file. A failure names the file and keeps the ones already made; cancelling keeps the finished ones and removes the partial one. The result lists every file and **Copy all** puts them all on the clipboard (done automatically when the clipboard setting is on). *One file* joins the segments back to back in time order and encodes once; the size goal applies to the whole. The summary shows each file's estimate (the count and the largest when there are more than three) or the total.
+- **Joins** (pieces from one or more files): every piece is brought to one size, frame rate, pixel format and audio layout (the export settings, or the first piece's when they say Source or Auto); a piece of another aspect ratio is letterboxed, not stretched; a piece without audio is silent; then the concat filter joins them and the result is encoded once. Formats, rate modes, passes, speed, audio tracks, rotate, flip, crop and GPU with CPU fallback work as for one clip. GIF and copying the audio codec are disabled for joins, and crop needs pieces of one size. With *Original quality*, each piece is stream-copied to a temp file and the files are concatenated without re-encoding (the pieces need the same codecs, size and audio); cuts start at the keyframe before each in point.
 - Exports go to `<Videos>/Snip` (changeable) as `<name>-clip.<ext>`. The name is editable, and existing files are never overwritten (`-2`, `-3`…). Partial files never appear there: work happens in the cache folder, and cancelling removes everything.
 
 ## Export settings
@@ -105,7 +113,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -- --ignored download_every_plat
 - Clips sorted by length keep unknown durations last until the background probe finishes.
 - No timeline zoom and no audio waveform. On long recordings, use the hover preview and the frame-step keys.
 - Dragging the exported file out of the window into another app isn't supported (`tauri-plugin-drag` needs an older Tauri). Use Copy file and paste instead.
-- Stream copy cuts start at a keyframe, so they can begin a little before the in point.
+- Stream copy cuts start at a keyframe, so they can begin a little before the in point. This applies to every piece of a stream-copy join.
 - Only the first video stream is exported; subtitles and data streams are dropped.
 - The Linux clipboard support is X11 only. Pasting into native Wayland apps depends on XWayland clipboard sync.
 - On macOS, the downloaded ffmpeg is run as is. Whether Gatekeeper accepts it depends on how the builds are signed (untested).

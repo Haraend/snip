@@ -53,6 +53,13 @@ export interface ExportPrefs extends ExportSettings {
   presets: SavedPreset[];
 }
 
+/** One range of one input file; a join concatenates a list of these in order. */
+export interface Piece {
+  input: string;
+  start: number;
+  end: number;
+}
+
 export interface ExportOptions extends ExportSettings {
   start: number;
   end: number;
@@ -209,6 +216,9 @@ export interface ExportProgress {
   speed: number | null;
   eta: number | null;
   stage: string;
+  /** 1-based file being made, of `items`. */
+  item: number;
+  items: number;
 }
 
 export interface Outcome {
@@ -224,7 +234,8 @@ export interface ExportEvent {
   id: string;
   state: "running" | "done" | "failed" | "cancelled";
   progress?: ExportProgress;
-  outcome?: Outcome;
+  /** Every file made so far. */
+  outcomes?: Outcome[];
   error?: string;
   log?: string;
   copied: boolean;
@@ -271,9 +282,15 @@ export const api = {
   liveSource: (path: string) => invoke<string>("live_source", { path }),
   filmstrip: (path: string, duration: number, count: number) => invoke<(string | null)[]>("filmstrip", { path, duration, count }),
   planExport: (path: string, options: ExportOptions) => invoke<PlanPreview>("plan_export", { path, options }),
+  planSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions) => invoke<PlanPreview[]>("plan_segments", { path, ranges, options }),
+  planJoin: (pieces: Piece[], options: ExportOptions) => invoke<PlanPreview>("plan_join", { pieces, options }),
   startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),
+  startJoin: (pieces: Piece[], options: ExportOptions, name: string) => invoke<string>("start_join", { pieces, options, name }),
+  startSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions, name: string) =>
+    invoke<string>("start_segments", { path, ranges, options, name }),
   cancelExport: (id: string) => invoke<void>("cancel_export", { id }),
   copyFile: (path: string) => invoke<void>("copy_file", { path }),
+  copyFiles: (paths: string[]) => invoke<void>("copy_files", { paths }),
   reveal: (path: string) => invoke<void>("reveal", { path }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
   trashFile: (path: string) => invoke<void>("trash_file", { path }),

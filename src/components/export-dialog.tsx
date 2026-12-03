@@ -57,6 +57,8 @@ export function ExportDialog({
   prefs,
   onPrefs,
   probe,
+  joined,
+  estimate,
   tools,
   preview,
   tracks,
@@ -73,6 +75,10 @@ export function ExportDialog({
   prefs: ExportPrefs;
   onPrefs: (p: ExportPrefs) => void;
   probe: Probe | null;
+  /** Several segments go into one file. */
+  joined: boolean;
+  /** Size line for a job of several files, in place of the one file estimate. */
+  estimate?: string | null;
   tools: ToolsStatus | null;
   preview: PlanPreview | null;
   tracks: number[];
@@ -189,7 +195,7 @@ export function ExportDialog({
                   </SelectTrigger>
                   <SelectContent>
                     {FORMATS.map((f) => (
-                      <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value)} description={unavailable.get(f.value) ? NOT_IN_BUILD : undefined}>
+                      <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value) || (joined && f.value === "gif")} description={unavailable.get(f.value) ? NOT_IN_BUILD : joined && f.value === "gif" ? "not when joining" : undefined}>
                         {f.label}
                       </SelectItem>
                     ))}
@@ -377,7 +383,7 @@ export function ExportDialog({
                         {{ aac: "AAC", opus: "Opus", mp3: "MP3" }[c]}
                       </SelectItem>
                     ))}
-                    <SelectItem value="copy" disabled={filtered} description={filtered ? "one track, no processing" : undefined}>
+                    <SelectItem value="copy" disabled={filtered || joined} description={joined ? "not when joining" : filtered ? "one track, no processing" : undefined}>
                       Copy
                     </SelectItem>
                   </SelectContent>
@@ -515,7 +521,7 @@ export function ExportDialog({
         <DialogFooter className="flex-col items-stretch gap-2">
           <div className="flex items-center justify-between gap-2">
             <span className={`min-w-0 flex-1 truncate text-xs tabular ${preview?.error ? "text-warning" : "text-fg"}`}>
-              {preview?.error ?? summaryText(s, g.kind, copy, gif)}
+              {preview?.error ?? summaryText(s, g.kind, copy, gif, estimate)}
             </span>
             <DialogClose asChild>
               <Button variant="primary">Done</Button>

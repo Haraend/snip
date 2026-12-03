@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tokio::sync::watch;
 
-use crate::plan::{self, Caps, ExportOptions, Format, Goal, Plan};
+use crate::plan::{self, Caps, ExportOptions, Format, Goal, Piece, Plan};
 use crate::probe::Probe;
 use crate::proc::{run_ffmpeg, RunError, Tick};
 
@@ -18,6 +18,37 @@ pub struct ExportProgress {
     /// Seconds remaining in the current attempt.
     pub eta: Option<f64>,
     pub stage: String,
+    /// 1-based file being made, of `items` (several files in one job).
+    pub item: usize,
+    pub items: usize,
+}
+
+/// What to export from: one file, or pieces of one or more files joined into one output.
+pub enum Source<'a> {
+    One { input: &'a Path, probe: &'a Probe },
+    Join { pieces: &'a [Piece], probes: &'a [Probe] },
+}
+
+impl Source<'_> {
+    pub fn build(&self, opts: &ExportOptions, caps: &Caps) -> Result<Plan, String> {
+        match self {
+            Source::One { probe, .. } => plan::build(probe, opts, caps),
+            Source::Join { pieces, probes } => plan::build_join(pieces, &probes.iter().collect::<Vec<_>>(), opts, caps),
+        }
+    }
+
+    /// The path `Plan::argv` is given (a join carries its own inputs).
+    fn input(&self) -> &Path {
+        match self {
+            Source::One { input, .. } => input,
+            Source::Join { pieces, .. } => &pieces[0].input,
+        }
+    }
+}
+
+/// `<stem>-1`, `<stem>-2`, … for the files of one job.
+pub fn numbered_stem(stem: &str, n: usize) -> String {
+    format!("{stem}-{n}")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,15 +72,15 @@ pub fn attempt_progress(t: &Tick, length: f64, pass: usize, passes: usize, stage
     let done = if length > 0.0 { (t.out_time / length).clamp(0.0, 1.0) } else { 0.0 };
     let percent = (pass as f64 + done) / passes as f64;
     let remaining = ((1.0 - done) + (passes - pass - 1) as f64) * length;
-    ExportProgress { percent, speed: t.speed, eta: t.speed.map(|s| remaining / s), stage: stage.to_string() }
+    ExportProgress { percent, speed: t.speed, eta: t.speed.map(|s| remaining / s), stage: stage.to_string(), item: 1, items: 1 }
 }
 
 /// The next attempt after an output of `size` bytes overshot `target`.
-pub fn shrink(plan: &Plan, opts: &mut ExportOptions, probe: &Probe, caps: &Caps, size: u64, target: u64) -> Result<Plan, String> {
+pub fn shrink(plan: &Plan, opts: &mut ExportOptions, src: &Source, caps: &Caps, size: u64, target: u64) -> Result<Plan, String> {
     let ratio = target as f64 / size as f64 * 0.97;
     if opts.format == Format::Gif {
         opts.gif_step += 1;
-        return plan::build(probe, opts, caps);
+        return src.build(opts, caps);
     }
     match plan.video_bps() {
         Some(v) => {
@@ -65,7 +96,7 @@ pub fn shrink(plan: &Plan, opts: &mut ExportOptions, probe: &Probe, caps: &Caps,
             if let Goal::Size { mb } = opts.goal {
                 opts.goal = Goal::Size { mb: mb * ratio };
             }
-            plan::build(probe, opts, caps)
+            src.build(opts, caps)
         }
     }
 }
@@ -103,11 +134,118 @@ pub async fn run(
     out_dir: &Path,
     stem: &str,
     work: &Path,
+    cancel: watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> Result<Outcome, RunError> {
+    run_source(ffmpeg, caps, &Source::One { input, probe }, opts, out_dir, stem, work, cancel, on).await
+}
+
+/// Join `pieces` (probed as `probes`, same order) into one output. See `plan::build_join`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_join(
+    ffmpeg: &Path,
+    caps: &Caps,
+    pieces: &[Piece],
+    probes: &[Probe],
+    opts: &ExportOptions,
+    out_dir: &Path,
+    stem: &str,
+    work: &Path,
+    cancel: watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> Result<Outcome, RunError> {
+    if pieces.is_empty() || pieces.len() != probes.len() {
+        return Err(RunError::msg("Add at least one piece"));
+    }
+    run_source(ffmpeg, caps, &Source::Join { pieces, probes }, opts, out_dir, stem, work, cancel, on).await
+}
+
+/// What a job of several files made, and what stopped it.
+pub struct BatchResult {
+    pub outcomes: Vec<Outcome>,
+    /// 0-based index of the range that failed or was cancelled.
+    pub stopped: Option<(usize, RunError)>,
+}
+
+/// One output per range of `input`, one after another (`<stem>-1`, `<stem>-2`, …). Each file
+/// meets the size goal on its own. Files already made stay when a later one fails or is cancelled.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_batch(
+    ffmpeg: &Path,
+    caps: &Caps,
+    input: &Path,
+    probe: &Probe,
+    opts: &ExportOptions,
+    ranges: &[(f64, f64)],
+    out_dir: &Path,
+    stem: &str,
+    work: &Path,
+    cancel: watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> BatchResult {
+    let items = ranges.len();
+    let mut outcomes = Vec::new();
+    let result = async {
+        for (i, (start, end)) in ranges.iter().enumerate() {
+            let o = ExportOptions { start: *start, end: *end, ..opts.clone() };
+            let mut tag = |mut p: ExportProgress| {
+                (p.item, p.items) = (i + 1, items);
+                on(p);
+            };
+            let r = run(ffmpeg, caps, input, probe, &o, out_dir, &numbered_stem(stem, i + 1), &work.join(i.to_string()), cancel.clone(), &mut tag).await;
+            match r {
+                Ok(out) => outcomes.push(out),
+                Err(e) => return Some((i, e)),
+            }
+        }
+        None
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(work);
+    BatchResult { outcomes, stopped: result }
+}
+
+/// Stream-copy join: cut each piece to a temp file, then concatenate. Progress is shared out
+/// evenly between the cuts and the concatenation.
+async fn run_copy_join(
+    ffmpeg: &Path,
+    plan: &Plan,
+    input: &Path,
+    tmp: &Path,
+    work: &Path,
+    cancel: &mut watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> Result<(), RunError> {
+    std::fs::write(work.join(plan::CONCAT_LIST), plan.concat_list()).map_err(|e| RunError::msg(format!("Cannot write in the work folder: {e}")))?;
+    let runs = plan.argv(input, tmp);
+    let n = runs.len();
+    for (i, args) in runs.iter().enumerate() {
+        let (len, stage) = if i + 1 < n { (plan.cut_length(i), "Copying") } else { (plan.length, "Joining") };
+        run_ffmpeg(ffmpeg, args, work, cancel, &mut |t| {
+            let mut p = attempt_progress(&t, len, 0, 1, stage);
+            p.percent = (i as f64 + p.percent) / n as f64;
+            on(p);
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_source(
+    ffmpeg: &Path,
+    caps: &Caps,
+    src: &Source<'_>,
+    opts: &ExportOptions,
+    out_dir: &Path,
+    stem: &str,
+    work: &Path,
     mut cancel: watch::Receiver<bool>,
     on: &mut (dyn FnMut(ExportProgress) + Send),
 ) -> Result<Outcome, RunError> {
+    let input = src.input();
     let mut opts = opts.clone();
-    let mut plan = plan::build(probe, &opts, caps).map_err(RunError::msg)?;
+    let mut plan = src.build(&opts, caps).map_err(RunError::msg)?;
     let target = plan.target_bytes;
     let _ = std::fs::remove_dir_all(work);
     let result = async {
@@ -117,6 +255,10 @@ pub async fn run(
         let mut skip_first_pass = false;
         let size = loop {
             let tmp = work.join(format!("output.{}", plan.ext));
+            if plan.is_copy_join() {
+                run_copy_join(ffmpeg, &plan, input, &tmp, work, &mut cancel, on).await?;
+                break std::fs::metadata(&tmp).map(|m| m.len()).map_err(|e| RunError::msg(format!("No output was written: {e}")))?;
+            }
             let argvs = plan.argv(input, &tmp);
             let n = argvs.len();
             let mut failed = None;
@@ -139,7 +281,7 @@ pub async fn run(
                         // Drivers can fail mid-job; the CPU encoder always works.
                         note = Some(format!("The GPU encoder failed ({message}); used the CPU instead"));
                         opts.gpu = false;
-                        plan = plan::build(probe, &opts, caps).map_err(RunError::msg)?;
+                        plan = src.build(&opts, caps).map_err(RunError::msg)?;
                         skip_first_pass = false;
                         continue;
                     }
@@ -161,7 +303,7 @@ pub async fn run(
                         )));
                     }
                     let gif = opts.format == Format::Gif;
-                    plan = shrink(&plan, &mut opts, probe, caps, size, t).map_err(RunError::msg)?;
+                    plan = shrink(&plan, &mut opts, src, caps, size, t).map_err(RunError::msg)?;
                     skip_first_pass = !gif && plan.passes() == 2;
                     let _ = std::fs::remove_file(&tmp);
                 }

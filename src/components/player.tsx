@@ -1,13 +1,15 @@
-import { Film, FolderOpen, Pause, Play, Repeat, Volume2, VolumeX } from "lucide-react";
+import { Film, FolderOpen, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/shell";
-import { MIN_SEL, type Selection, Timeline } from "@/components/timeline";
+import { SegmentStrip } from "@/components/segment-strip";
+import { Timeline } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Kbd, Spinner } from "@/components/ui/misc";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
 import { fileUrl, type OpenInfo, type Probe } from "@/lib/api";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
+import { activate, activeOf, add, remove, setIn, setOut, type Segments, step } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
 import { usePlayback } from "@/lib/use-playback";
 import { cn } from "@/lib/utils";
@@ -22,6 +24,10 @@ export interface PlayerHandle {
   jumpOut(): void;
   toggleMute(): void;
   playSelection(): void;
+  addSegment(): void;
+  removeSegment(): void;
+  prevSegment(): void;
+  nextSegment(): void;
 }
 
 export type { PlayerStatus };
@@ -45,11 +51,11 @@ export function Player({
   status,
   fps,
   duration,
-  sel,
+  segments,
   frames,
   hasMedia,
   onDuration,
-  onSel,
+  onSegments,
   onStatus,
   onOpen,
   onRetry,
@@ -60,11 +66,11 @@ export function Player({
   status: PlayerStatus;
   fps: number;
   duration: number;
-  sel: Selection;
+  segments: Segments;
   frames: (string | null)[];
   hasMedia: boolean;
   onDuration: (d: number) => void;
-  onSel: (s: Selection) => void;
+  onSegments: (s: Segments) => void;
   onStatus: (s: PlayerStatus) => void;
   onOpen: () => void;
   onRetry: () => void;
@@ -79,8 +85,11 @@ export function Player({
   const [loop, setLoop] = useState(false);
   const scrubbing = useRef(false);
   const wasPlaying = useRef(false);
+  const sel = activeOf(segments);
   const selRef = useRef(sel);
   selRef.current = sel;
+  const segRef = useRef(segments);
+  segRef.current = segments;
   const loopRef = useRef(loop);
   loopRef.current = loop;
 
@@ -151,6 +160,15 @@ export function Player({
   }, [hasMedia, seek]);
 
   const now = () => pbRef.current.position();
+  // Activating a segment also puts the playhead at its start.
+  const goTo = useCallback(
+    (next: Segments) => {
+      if (next === segRef.current) return;
+      onSegments(next);
+      seek(activeOf(next).start);
+    },
+    [onSegments, seek],
+  );
   const frame = 1 / (fps > 0 ? fps : 30);
 
   const actions = useMemo<PlayerHandle>(
@@ -167,17 +185,18 @@ export function Player({
       },
       // Setting in after out (or out before in) starts a new range from that point.
       setIn: () => {
-        const t = now();
-        const s = selRef.current;
-        if (t > duration - MIN_SEL) return;
-        onSel(t < s.end - MIN_SEL ? { start: t, end: s.end } : { start: t, end: duration });
+        if (duration > 0) onSegments(setIn(segRef.current, now(), duration));
       },
       setOut: () => {
-        const t = now();
-        const s = selRef.current;
-        if (t < MIN_SEL) return;
-        onSel(t > s.start + MIN_SEL ? { start: s.start, end: t } : { start: 0, end: t });
+        if (duration > 0) onSegments(setOut(segRef.current, now(), duration));
       },
+      addSegment: () => {
+        const next = duration > 0 ? add(segRef.current, now(), duration) : null;
+        if (next) onSegments(next);
+      },
+      removeSegment: () => onSegments(remove(segRef.current)),
+      prevSegment: () => goTo(step(segRef.current, -1)),
+      nextSegment: () => goTo(step(segRef.current, 1)),
       jumpIn: () => seek(selRef.current.start),
       jumpOut: () => seek(selRef.current.end),
       toggleMute: () => setVol((v) => ({ ...v, muted: !v.muted })),
@@ -193,7 +212,7 @@ export function Player({
         }
       },
     }),
-    [togglePlay, seek, frame, duration, onSel],
+    [togglePlay, seek, frame, duration, onSegments, goTo],
   );
   useImperativeHandle(ref, () => actions, [actions]);
 
@@ -259,9 +278,9 @@ export function Player({
         <Timeline
           duration={hasMedia ? duration : 0}
           time={time}
-          sel={sel}
+          segments={segments}
           frames={frames}
-          onSel={onSel}
+          onSegments={onSegments}
           onSeek={seek}
           onScrub={(active) => {
             const v = video.current;
@@ -273,6 +292,7 @@ export function Player({
             } else if (wasPlaying.current) void v.play().catch(() => {});
           }}
         />
+        <SegmentStrip segments={segments} onActivate={(i) => goTo(activate(segments, i))} onRemove={(i) => onSegments(remove(segments, i))} />
         <div className="flex h-10 items-center gap-2 px-3 pb-2">
           <Tooltip label={<>Play / pause <Kbd>Space</Kbd></>}>
             <Button variant="ghost" size="icon" aria-label={playing ? "Pause" : "Play"} disabled={!ready} onClick={togglePlay}>
@@ -333,6 +353,11 @@ export function Player({
               <span className="hidden text-fg-faint @2xl:inline">Length</span>
               <span className="min-w-12 text-right font-medium text-fg tabular">{formatTime(length)}</span>
             </span>
+            <Tooltip label={<>Add segment at playhead <Kbd>N</Kbd></>}>
+              <Button variant="ghost" size="icon" aria-label="Add segment" disabled={!ready} onClick={() => actions.addSegment()}>
+                <Plus />
+              </Button>
+            </Tooltip>
             <Tooltip label="Play selection on a loop">
               <Button
                 variant="ghost"

@@ -3,7 +3,7 @@
 //! `text/uri-list` and `x-special/gnome-copied-files`.
 
 use clipboard_rs::{Clipboard, ClipboardContext};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// On X11 the clipboard is served by the owning process; one long-lived context keeps serving.
@@ -41,16 +41,20 @@ pub fn file_uri(path: &Path) -> String {
     format!("file://{}", percent_encode(path.as_os_str().as_encoded_bytes(), SET))
 }
 
-pub fn copy_file(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Err(format!("{} no longer exists", path.display()));
+/// Put every file on the clipboard at once.
+pub fn copy_files(paths: &[PathBuf]) -> Result<(), String> {
+    if let Some(missing) = paths.iter().find(|p| !p.is_file()) {
+        return Err(format!("{} no longer exists", missing.display()));
+    }
+    if paths.is_empty() {
+        return Err("Nothing to copy".into());
     }
     let mut guard = CTX.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Some(ClipboardContext::new().map_err(|e| format!("Clipboard unavailable: {e}"))?);
     }
     let ctx = guard.as_ref().ok_or("Clipboard unavailable")?;
-    ctx.set_files(vec![clipboard_entry(path)]).map_err(|e| format!("Could not copy: {e}"))
+    ctx.set_files(paths.iter().map(|p| clipboard_entry(p)).collect()).map_err(|e| format!("Could not copy: {e}"))
 }
 
 #[cfg(test)]

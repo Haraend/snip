@@ -1,17 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { fileUrl } from "@/lib/api";
+import { activate, activeOf, hit, resize, type Segments } from "@/lib/segments";
 import { formatTime, tickStep } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
-export interface Selection {
-  start: number;
-  end: number;
-}
-
 type Drag = "seek" | "in" | "out";
 
-/** Smallest selection the handles allow. */
-export const MIN_SEL = 0.1;
 const SLOT_W = 84; // ~16:9 at the 48px track height
 
 /**
@@ -21,17 +15,17 @@ const SLOT_W = 84; // ~16:9 at the 48px track height
 export function Timeline({
   duration,
   time,
-  sel,
+  segments,
   frames,
-  onSel,
+  onSegments,
   onSeek,
   onScrub,
 }: {
   duration: number;
   time: number;
-  sel: Selection;
+  segments: Segments;
   frames: (string | null)[];
-  onSel: (s: Selection) => void;
+  onSegments: (s: Segments) => void;
   /** `final` is false while dragging. */
   onSeek: (t: number, final: boolean) => void;
   onScrub: (active: boolean) => void;
@@ -40,8 +34,9 @@ export function Timeline({
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
   const [drag, setDrag] = useState<Drag | null>(null);
-  const selRef = useRef(sel);
-  selRef.current = sel;
+  const segRef = useRef(segments);
+  segRef.current = segments;
+  const sel = activeOf(segments);
 
   useEffect(() => {
     const el = track.current;
@@ -61,18 +56,15 @@ export function Timeline({
   };
 
   const apply = (kind: Drag, t: number, final: boolean) => {
-    const s = selRef.current;
-    if (kind === "in") {
-      const start = Math.min(t, s.end - MIN_SEL);
-      onSel({ start: Math.max(0, start), end: s.end });
-      onSeek(Math.max(0, start), final);
-    } else if (kind === "out") {
-      const end = Math.max(t, s.start + MIN_SEL);
-      onSel({ start: s.start, end: Math.min(d, end) });
-      onSeek(Math.min(d, end), final);
-    } else {
+    if (kind === "seek") {
       onSeek(t, final);
+      return;
     }
+    const next = resize(segRef.current, kind, t, d);
+    segRef.current = next;
+    onSegments(next);
+    const a = activeOf(next);
+    onSeek(kind === "in" ? a.start : a.end, final);
   };
 
   const down = (kind: Drag) => (e: React.PointerEvent) => {
@@ -82,7 +74,13 @@ export function Timeline({
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setDrag(kind);
     onScrub(true);
-    apply(kind, timeAt(e.clientX), false);
+    const t = timeAt(e.clientX);
+    if (kind === "seek") {
+      // Clicking another segment makes it the active one.
+      const i = hit(segRef.current, t);
+      if (i >= 0 && i !== segRef.current.active) onSegments(activate(segRef.current, i));
+    }
+    apply(kind, t, false);
   };
   const move = (e: React.PointerEvent) => {
     const t = timeAt(e.clientX);
@@ -103,6 +101,14 @@ export function Timeline({
   const ticks: number[] = [];
   // Labels near the right edge would be clipped; skip them.
   for (let t = 0; t <= d + 1e-6 && ticks.length < 200; t += step) if (t === 0 || (t / d) * width < width - 28) ticks.push(t);
+  // Stretches of the video no segment covers.
+  const gaps: { start: number; end: number }[] = [];
+  let at = 0;
+  for (const x of segments.list) {
+    if (x.start > at) gaps.push({ start: at, end: x.start });
+    at = Math.max(at, x.end);
+  }
+  if (at < d) gaps.push({ start: at, end: d });
   const hoverFrame = hover != null ? frameFor(hover) : null;
   const hoverLeft = hover != null ? Math.min(Math.max((hover / d) * width, 80), Math.max(80, width - 80)) : 0;
 
@@ -142,7 +148,16 @@ export function Timeline({
           <div className="absolute inset-y-0 left-0 bg-overlay" style={{ width: pct(sel.start) }} />
           <div className="absolute inset-y-0 right-0 bg-overlay" style={{ left: pct(sel.end) }} />
         </div>
-        {/* Selection frame + handles */}
+        {/* Segment frames: the active one full, the others dimmer. */}
+        {segments.list.map((x, i) =>
+          i === segments.active ? null : (
+            <div
+              key={x.start}
+              className="pointer-events-none absolute inset-y-0 rounded-md border-2 border-accent/50 bg-accent-subtle"
+              style={{ left: pct(x.start), width: `calc(${pct(x.end)} - ${pct(x.start)})` }}
+            />
+          ),
+        )}
         <div
           className="pointer-events-none absolute inset-y-0 rounded-md border-2 border-accent"
           style={{ left: pct(sel.start), width: `calc(${pct(sel.end)} - ${pct(sel.start)})` }}

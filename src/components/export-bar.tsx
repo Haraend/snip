@@ -4,23 +4,39 @@ import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef,
 import { toast } from "sonner";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { ExportDialog } from "@/components/export-dialog";
-import type { Selection } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Segmented } from "@/components/ui/tabs";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
   api, type ClipEntry, errorText, type ExportEvent, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
+import { activeOf, batchEstimate, combinePreviews, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { formatEta } from "@/lib/utils";
 
 export interface ExportHandle {
   start(): void;
+  /** Separate files <-> one file (several segments only). */
+  toggleJoin(): void;
+  /** Every file of the last export on the clipboard. */
+  copyResult(): void;
+}
+
+type Mode = "separate" | "join";
+const MODE_KEY = "snip.join";
+
+function loadMode(): Mode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "join" ? "join" : "separate";
+  } catch {
+    return "separate";
+  }
 }
 
 const RESOLUTIONS = ["1440", "1080", "720", "480", "360"];
@@ -33,12 +49,12 @@ function goalValue(g: Goal, presets: SizePreset[]): string {
 }
 
 type Job = { id: string; progress: ExportProgress | null };
-type Result = { outcome: Outcome; entry: ClipEntry | null; copied: boolean };
+type Result = { outcomes: Outcome[]; entry: ClipEntry | null; copied: boolean };
 
 export function ExportBar({
   ref,
   media,
-  sel,
+  segments,
   prefs,
   onPrefs,
   tools,
@@ -52,7 +68,7 @@ export function ExportBar({
 }: {
   ref: Ref<ExportHandle>;
   media: MediaInfo | null;
-  sel: Selection;
+  segments: Segments;
   prefs: ExportPrefs;
   onPrefs: (p: ExportPrefs) => void;
   tools: ToolsStatus | null;
@@ -74,12 +90,25 @@ export function ExportBar({
   const [dialog, setDialog] = useState(false);
   const jobRef = useRef<string | null>(null);
 
+  const [mode, setMode] = useState<Mode>(loadMode);
+  const [batch, setBatch] = useState<PlanPreview[] | null>(null);
   const probe = media?.probe ?? null;
   const tracks = probe?.audio ?? [];
   // Every track is ticked until the user changes it for this file.
   const ticked = picked.path === media?.path ? picked.tracks : allTracks(probe);
   const setTicked = (t: number[]) => setPicked({ path: media?.path ?? null, tracks: t });
   const unavailable = useMemo(() => new Map((tools?.formats ?? []).map((f) => [f.format, f.unavailable])), [tools]);
+  const multi = segments.list.length > 1;
+  const joined = multi && mode === "join";
+  const active = activeOf(segments);
+  const chooseMode = useCallback((m: Mode) => {
+    setMode(m);
+    try {
+      localStorage.setItem(MODE_KEY, m);
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
 
   // A new file: fresh name.
   useEffect(() => {
@@ -88,28 +117,46 @@ export function ExportBar({
   }, [media?.path]);
 
   const options: ExportOptions | null = useMemo(
-    () => (media ? { ...settingsOf(prefs), start: sel.start, end: sel.end, audio: ticked, gpu } : null),
+    () => (media ? { ...settingsOf(prefs), start: active.start, end: active.end, audio: ticked, gpu } : null),
     // biome-ignore lint/correctness/useExhaustiveDependencies: `ticked` is derived from picked and media
-    [media, sel.start, sel.end, prefs, picked, gpu],
+    [media, active.start, active.end, prefs, picked, gpu],
   );
-  // Live plan preview (debounced).
+  const path = media?.path ?? "";
+  const pieces = useMemo(() => segments.list.map((s) => ({ input: path, start: s.start, end: s.end })), [segments.list, path]);
+  // Live plan preview (debounced): one file, the join, or one plan per segment.
   useEffect(() => {
     if (!media || !options || !ready) {
       setPreview(null);
+      setBatch(null);
       return;
     }
     let stale = false;
+    const fail = (e: unknown) => !stale && setPreview({ summary: null, ext: null, command: null, error: errorText(e) });
     const t = setTimeout(() => {
-      api
-        .planExport(media.path, options)
-        .then((p) => !stale && setPreview(p))
-        .catch((e) => !stale && setPreview({ summary: null, ext: null, command: null, error: errorText(e) }));
+      if (multi && !joined) {
+        api
+          .planSegments(media.path, pieces, options)
+          .then((list) => {
+            if (stale) return;
+            setBatch(list);
+            setPreview(combinePreviews(list));
+          })
+          .catch(fail);
+        return;
+      }
+      (joined ? api.planJoin(pieces, options) : api.planExport(media.path, options))
+        .then((p) => {
+          if (stale) return;
+          setBatch(null);
+          setPreview(p);
+        })
+        .catch(fail);
     }, 120);
     return () => {
       stale = true;
       clearTimeout(t);
     };
-  }, [media, options, ready]);
+  }, [media, options, ready, multi, joined, pieces]);
 
   useEffect(() => {
     const un = listen<ExportEvent>("export", async ({ payload: e }) => {
@@ -120,14 +167,20 @@ export function ExportBar({
       }
       jobRef.current = null;
       setJob(null);
-      if (e.state === "done" && e.outcome) {
-        const outcome = e.outcome;
-        setResult({ outcome, entry: null, copied: e.copied });
-        onExported(outcome);
-        if (e.copied) toast.success("Copied to clipboard", { description: outcome.output });
-        else toast.success("Export finished", { description: outcome.output });
-        if (outcome.note) toast.warning(outcome.note);
-        api.clipEntry(outcome.output).then((entry) => setResult((r) => (r?.outcome.output === outcome.output ? { ...r, entry } : r))).catch(() => {});
+      const outcomes = e.outcomes ?? [];
+      const first = outcomes[0];
+      if (first) {
+        setResult({ outcomes, entry: null, copied: e.copied });
+        onExported(first);
+        if (outcomes.length === 1) {
+          api.clipEntry(first.output).then((entry) => setResult((r) => (r?.outcomes[0]?.output === first.output ? { ...r, entry } : r))).catch(() => {});
+        }
+      }
+      if (e.state === "done" && first) {
+        const what = outcomes.length > 1 ? `${outcomes.length} files` : first.output;
+        if (e.copied) toast.success(outcomes.length > 1 ? "Copied files to clipboard" : "Copied to clipboard", { description: what });
+        else toast.success("Export finished", { description: what });
+        for (const o of outcomes) if (o.note) toast.warning(o.note);
       } else if (e.state === "failed") {
         setFailure(e.error ?? "Export failed");
         toast.error("Export failed", { description: e.error });
@@ -144,17 +197,40 @@ export function ExportBar({
       if (blocked || !media || !options) return;
       setFailure(null);
       setResult(null);
+      const o = goal ? { ...options, goal } : options;
+      const n = name || media.defaultName;
       try {
-        const id = await api.startExport(media.path, goal ? { ...options, goal } : options, name || media.defaultName);
+        const id = !multi
+          ? await api.startExport(media.path, o, n)
+          : joined
+            ? await api.startJoin(pieces, o, n)
+            : await api.startSegments(media.path, pieces, o, n);
         jobRef.current = id;
         setJob({ id, progress: null });
       } catch (e) {
         setFailure(errorText(e));
       }
     },
-    [blocked, media, options, name],
+    [blocked, media, options, name, multi, joined, pieces],
   );
-  useImperativeHandle(ref, () => ({ start: () => void start() }), [start]);
+  const resultRef = useRef(result);
+  resultRef.current = result;
+  useImperativeHandle(
+    ref,
+    () => ({
+      start: () => void start(),
+      toggleJoin: () => multi && chooseMode(joined ? "separate" : "join"),
+      copyResult: () => {
+        const r = resultRef.current;
+        if (!r) return;
+        api
+          .copyFiles(r.outcomes.map((o) => o.output))
+          .then(() => toast.success(r.outcomes.length > 1 ? "Copied files to clipboard" : "Copied to clipboard"))
+          .catch((e) => toast.error(errorText(e)));
+      },
+    }),
+    [start, multi, joined, chooseMode],
+  );
 
   const setGoal = (v: string) => {
     if (v === "copy") onPrefs({ ...prefs, goal: { kind: "copy" } });
@@ -175,12 +251,24 @@ export function ExportBar({
   const customSize = prefs.width != null || prefs.height != null;
   const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
   const allPresets = [...BUILTIN_PRESETS, ...prefs.presets];
-  const summary = summaryText(s, prefs.goal.kind, copy, gif);
+  const summary = summaryText(s, prefs.goal.kind, copy, gif, batch ? batchEstimate(batch) : undefined);
 
   return (
     <div className="@container flex shrink-0 flex-col gap-2 border-t border-line px-3 py-2">
       {result && <ResultRow result={result} onDismiss={() => setResult(null)} />}
       <div className="flex flex-wrap items-center gap-2">
+        {multi && (
+          <Tooltip label={<>Separate files or one file <Kbd>Ctrl</Kbd> <Kbd>J</Kbd></>}>
+            <Segmented
+              value={mode}
+              onValueChange={chooseMode}
+              options={[
+                { value: "separate", label: "Separate files" },
+                { value: "join", label: "One file" },
+              ]}
+            />
+          </Tooltip>
+        )}
         {/* Built-in presets are the size goals next to this; the picker is for saved ones. */}
         {prefs.presets.length > 0 && (
           <Select value="" onValueChange={(v) => onPrefs({ ...prefs, ...allPresets.find((p) => p.name === v)?.settings })}>
@@ -249,7 +337,7 @@ export function ExportBar({
           </SelectTrigger>
           <SelectContent>
             {FORMATS.map((f) => (
-              <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value)} description={unavailable.get(f.value) ? NOT_IN_BUILD : undefined}>
+              <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value) || (joined && f.value === "gif")} description={unavailable.get(f.value) ? NOT_IN_BUILD : joined && f.value === "gif" ? "not when joining" : undefined}>
                 {f.label}
               </SelectItem>
             ))}
@@ -312,7 +400,7 @@ export function ExportBar({
             )}
           </div>
           {!failure && !preview?.error && s?.copyFits && !copy && (
-            <Tooltip label={`Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`}>
+            <Tooltip label={multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`}>
               <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
                 No re-encode
               </Button>
@@ -329,7 +417,7 @@ export function ExportBar({
               onKeyDown={(e) => e.key === "Enter" && void start()}
             />
             <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
-              .{ext || "…"}
+              {multi && !joined ? "-n" : ""}.{ext || "…"}
             </span>
             <Tooltip label={exportDir}>
               <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e)))}>
@@ -350,6 +438,8 @@ export function ExportBar({
         prefs={prefs}
         onPrefs={onPrefs}
         probe={probe}
+        joined={joined}
+        estimate={batch ? batchEstimate(batch) : undefined}
         tools={tools}
         preview={preview}
         tracks={ticked}
@@ -370,6 +460,7 @@ function ProgressRow({ job, onCancel }: { job: Job; onCancel: () => void }) {
   return (
     <div className="flex h-7 items-center gap-3">
       <span className="w-36 shrink-0 truncate text-xs text-fg">{p?.stage ?? "Starting"}</span>
+      {p && p.items > 1 && <span className="shrink-0 text-xs text-fg tabular">{`${p.item} / ${p.items}`}</span>}
       <Progress value={p ? p.percent : null} className="flex-1" />
       <span className="w-10 shrink-0 text-right text-xs text-fg tabular">{p ? `${Math.floor(p.percent * 100)}%` : ""}</span>
       <span className="hidden w-12 shrink-0 text-right text-xs text-fg-muted tabular @xl:inline">{p?.speed ? `${p.speed.toFixed(1)}×` : ""}</span>
@@ -381,14 +472,43 @@ function ProgressRow({ job, onCancel }: { job: Job; onCancel: () => void }) {
   );
 }
 
-function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => void }) {
-  const o = result.outcome;
-  const name = o.output.split(/[\\/]/).pop() ?? o.output;
-  const act = (f: () => Promise<void>, ok?: string) => () => {
+const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+function run(f: () => Promise<void>, ok?: string) {
+  return () => {
     f()
       .then(() => ok && toast.success(ok))
       .catch((e) => toast.error(errorText(e)));
   };
+}
+
+function FileActions({ output }: { output: string }) {
+  return (
+    <>
+      <Tooltip label="Copy file">
+        <Button size="icon-sm" variant="ghost" aria-label="Copy file" onClick={run(() => api.copyFile(output), "Copied to clipboard")}>
+          <Clipboard />
+        </Button>
+      </Tooltip>
+      <Tooltip label="Show in folder">
+        <Button size="icon-sm" variant="ghost" aria-label="Show in folder" onClick={run(() => api.reveal(output))}>
+          <FolderOpen />
+        </Button>
+      </Tooltip>
+      <Tooltip label="Open">
+        <Button size="icon-sm" variant="ghost" aria-label="Open" onClick={run(() => api.openPath(output))}>
+          <ExternalLink />
+        </Button>
+      </Tooltip>
+    </>
+  );
+}
+
+function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => void }) {
+  const { outcomes } = result;
+  if (outcomes.length > 1) return <ResultList result={result} onDismiss={onDismiss} />;
+  const o = outcomes[0];
+  const name = fileName(o.output);
   return (
     <div className="flex h-12 min-w-0 items-center gap-3 rounded-md border border-line bg-raised px-2">
       <div className="h-9 w-16 shrink-0 overflow-hidden rounded-sm bg-active">
@@ -406,17 +526,19 @@ function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => voi
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button size="sm" variant="secondary" onClick={act(() => api.copyFile(o.output), "Copied to clipboard")}>
-          <Clipboard />
-          <span className="hidden @lg:inline">Copy file</span>
-        </Button>
+        <Tooltip label={<>Copy file <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>C</Kbd></>}>
+          <Button size="sm" variant="secondary" onClick={run(() => api.copyFile(o.output), "Copied to clipboard")}>
+            <Clipboard />
+            <span className="hidden @lg:inline">Copy file</span>
+          </Button>
+        </Tooltip>
         <Tooltip label="Show in folder">
-          <Button size="icon-sm" variant="ghost" aria-label="Show in folder" onClick={act(() => api.reveal(o.output))}>
+          <Button size="icon-sm" variant="ghost" aria-label="Show in folder" onClick={run(() => api.reveal(o.output))}>
             <FolderOpen />
           </Button>
         </Tooltip>
         <Tooltip label="Open">
-          <Button size="icon-sm" variant="ghost" aria-label="Open" onClick={act(() => api.openPath(o.output))}>
+          <Button size="icon-sm" variant="ghost" aria-label="Open" onClick={run(() => api.openPath(o.output))}>
             <ExternalLink />
           </Button>
         </Tooltip>
@@ -425,6 +547,47 @@ function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => voi
             <X />
           </Button>
         </Tooltip>
+      </div>
+    </div>
+  );
+}
+
+/** Several outputs: one row each under a header with Copy all. */
+function ResultList({ result, onDismiss }: { result: Result; onDismiss: () => void }) {
+  const { outcomes } = result;
+  const total = outcomes.reduce((n, o) => n + o.size, 0);
+  return (
+    <div className="flex min-w-0 flex-col rounded-md border border-line bg-raised">
+      <div className="flex h-8 min-w-0 items-center gap-2 border-b border-line px-2">
+        <CircleCheck className="size-3.5 shrink-0 text-success" />
+        <span className="min-w-0 flex-1 truncate text-sm text-fg tabular">
+          {outcomes.length} files · {formatMB(total)}
+          {result.copied ? " · copied" : ""}
+        </span>
+        <Tooltip label={<>Copy all <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>C</Kbd></>}>
+          <Button size="sm" variant="secondary" onClick={run(() => api.copyFiles(outcomes.map((o) => o.output)), "Copied files to clipboard")}>
+            <Clipboard />
+            Copy all
+          </Button>
+        </Tooltip>
+        <Tooltip label="Dismiss">
+          <Button size="icon-sm" variant="ghost" aria-label="Dismiss" onClick={onDismiss}>
+            <X />
+          </Button>
+        </Tooltip>
+      </div>
+      <div className="hidden max-h-16 flex-col divide-y divide-line overflow-y-auto [@media(min-height:600px)]:flex">
+        {outcomes.map((o) => (
+          <div key={o.output} className="flex h-8 shrink-0 min-w-0 items-center gap-2 px-2">
+            <span className="min-w-0 flex-1 truncate text-xs text-fg" title={o.output}>
+              {fileName(o.output)}
+            </span>
+            <span className="shrink-0 text-2xs text-fg-muted tabular">
+              {formatMB(o.size)} · {formatTime(o.length)}
+            </span>
+            <FileActions output={o.output} />
+          </div>
+        ))}
       </div>
     </div>
   );
