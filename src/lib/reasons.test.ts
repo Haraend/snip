@@ -27,7 +27,8 @@ test("tracks", () => {
   assert.equal(tracksWhy(0, false), "No audio in this file");
   assert.equal(tracksWhy(2, false), null);
   assert.equal(separateWhy("mp3"), "MP3 holds one track");
-  assert.equal(separateWhy("m4a"), null);
+  assert.equal(separateWhy("m4a"), "M4A is exported as one track");
+  assert.equal(separateWhy("mp4-h264"), null);
 });
 
 test("separate that comes out mixed is explained", () => {

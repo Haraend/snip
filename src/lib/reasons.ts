@@ -34,8 +34,8 @@ export function tracksWhy(count: number, gif: boolean): string | null {
   return gif ? "GIF has no sound" : count === 0 ? "No audio in this file" : null;
 }
 
-/** Keeping tracks apart: MP3 holds a single track. */
-export const separateWhy = (format: Format): string | null => (format === "mp3" ? "MP3 holds one track" : null);
+/** Keeping tracks apart: audio-only files come out as a single track. */
+export const separateWhy = (format: Format): string | null => (format === "mp3" ? "MP3 holds one track" : format === "m4a" ? "M4A is exported as one track" : null);
 
 /** Why several tracks come out as one although "separate" is chosen: MP3 always, otherwise when the plan says one track; null when they stay apart or it cannot be told. */
 export function mixedAnyway(mode: "mix" | "separate", ticked: number, format: Format, s: PlanPreview["summary"] | undefined): string | null {
