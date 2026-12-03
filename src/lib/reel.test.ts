@@ -1,24 +1,38 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as R from "./reel.ts";
+import type { Segments } from "./segments.ts";
 
-const item = (name: string, start: number, end: number, source = 60): R.NewPiece => ({ input: `/v/${name}.mp4`, name, start, end, source, thumb: null });
+const video = (name: string, source = 60): R.NewVideo => ({ input: `/v/${name}.mp4`, name, source, thumb: null });
 const names = (r: R.Reel) => r.list.map((p) => p.name).join(",");
-const abc = () => R.add(R.empty(), [item("a", 0, 4), item("b", 10, 15), item("c", 2, 3)]);
+const abc = () => ["a", "b", "c"].reduce((r, n) => R.add(r, video(n)), R.empty());
+const segs = (...list: [number, number][]): Segments => ({ list: list.map(([start, end]) => ({ start, end })), active: 0 });
+const memory: Record<string, Segments> = {
+  "/v/a.mp4": segs([0, 4], [10, 12]),
+  "/v/b.mp4": segs([10, 15]),
+};
 
-test("adding appends, numbers the pieces and selects the last one", () => {
+test("adding appends a video and selects it; a video already there is only selected", () => {
   const r = abc();
   assert.equal(names(r), "a,b,c");
   assert.equal(r.selected, 2);
-  assert.deepEqual(new Set(r.list.map((p) => p.id)).size, 3);
-  const more = R.add(r, [item("d", 0, 1)]);
-  assert.equal(names(more), "a,b,c,d");
-  assert.equal(more.selected, 3);
-  assert.equal(R.add(r, []), r);
+  assert.equal(new Set(r.list.map((p) => p.id)).size, 3);
+  const again = R.add(r, video("a"));
+  assert.equal(names(again), "a,b,c");
+  assert.equal(again.selected, 0);
+  assert.equal(R.add(R.select(r, 2), video("c")), R.select(r, 2));
+});
+
+test("toggle adds, then removes", () => {
+  const r = R.toggle(R.empty(), video("a"));
+  assert.equal(names(r), "a");
+  assert.equal(names(R.toggle(r, video("a"))), "");
+  assert.equal(R.indexOf(abc(), "/v/b.mp4"), 1);
+  assert.equal(R.indexOf(abc(), "/v/z.mp4"), -1);
 });
 
 test("ids are never reused after a removal", () => {
-  const r = R.add(R.remove(abc(), 0), [item("d", 0, 1)]);
+  const r = R.add(R.remove(abc(), 0), video("d"));
   assert.equal(new Set(r.list.map((p) => p.id)).size, 3);
 });
 
@@ -68,18 +82,6 @@ test("shift moves the selected piece by one and stops at the ends", () => {
   assert.equal(R.shift(r, 1), r);
 });
 
-test("update replaces the range of the selected piece and drops its thumbnail", () => {
-  let r = R.setThumb(abc(), 1, "/t.jpg");
-  r = R.select(r, 0);
-  const u = R.update(r, { start: 1, end: 2 });
-  assert.deepEqual([u.list[0].start, u.list[0].end], [1, 2]);
-  assert.equal(R.update(u, { start: 1, end: 2 }), u);
-  const withThumb = R.setThumb(u, u.list[0].id, "/x.jpg");
-  assert.equal(R.update(withThumb, { start: 3, end: 4 }).list[0].thumb, null);
-  assert.equal(R.update(r, { start: 0, end: 1 }, 9), r);
-  assert.equal(R.update(u, { start: 5, end: 6 }, 1).list[1].start, 5);
-});
-
 test("thumbnails are set by id, and only when they change", () => {
   const r = abc();
   const id = r.list[1].id;
@@ -87,14 +89,7 @@ test("thumbnails are set by id, and only when they change", () => {
   assert.equal(t.list[1].thumb, "/t.jpg");
   assert.equal(R.setThumb(t, id, "/t.jpg"), t);
   assert.equal(R.setThumb(t, 99, "/u.jpg"), t);
-});
-
-test("the thumbnail frame is the one at the middle of the piece", () => {
-  const p = (start: number, end: number, source = 60) => ({ ...item("x", start, end, source), id: 1 });
-  assert.equal(R.thumbIndex(p(0, 60)), 24);
-  assert.equal(R.thumbIndex(p(0, 1)), 0);
-  assert.equal(R.thumbIndex(p(59, 60)), 47);
-  assert.equal(R.thumbIndex(p(0, 1, 0)), 0);
+  assert.equal(R.thumbIndex(), 24);
 });
 
 test("clear empties the reel", () => {
@@ -103,21 +98,40 @@ test("clear empties the reel", () => {
   assert.equal(R.clear(c), c);
 });
 
-test("totals, with and without crossfade", () => {
-  const r = abc(); // 4 + 5 + 1
-  assert.equal(R.total(r), 10);
-  assert.equal(R.total(r, 0.5), 9);
-  assert.equal(R.total(R.empty(), 0.5), 0);
-  assert.equal(R.total(R.add(R.empty(), [item("a", 0, 4)]), 0.5), 4);
-  assert.equal(R.length(r.list[1]), 5);
+test("flatten gives every video's segments in reel order, and follows the segments", () => {
+  const r = R.move(abc(), 2, 0); // c, a, b
+  const p = R.flatten(r, (i) => memory[i]);
+  assert.deepEqual(
+    p.map((x) => [x.name, x.start, x.end, x.video, x.segment, x.count]),
+    [
+      ["c", 0, 60, 0, 0, 1],
+      ["a", 0, 4, 1, 0, 2],
+      ["a", 10, 12, 1, 1, 2],
+      ["b", 10, 15, 2, 0, 1],
+    ],
+  );
+  // Trimming a video later changes the export; a video never trimmed exports whole.
+  const trimmed = R.flatten(r, (i) => (i === "/v/c.mp4" ? segs([5, 9]) : memory[i]));
+  assert.deepEqual([trimmed[0].start, trimmed[0].end], [5, 9]);
+  assert.deepEqual(R.flatten(R.empty(), () => undefined), []);
 });
 
-test("a piece shorter than twice the crossfade is named", () => {
-  const r = abc();
-  const bad = R.tooShort(r, 0.6);
-  assert.equal(bad?.index, 2);
-  assert.equal(bad?.piece.name, "c");
-  assert.equal(R.tooShort(r, 0.5), null);
-  assert.equal(R.tooShort(r, 0), null);
-  assert.equal(R.tooShort(R.add(R.empty(), [item("a", 0, 0.1)]), 1), null);
+test("totals, with and without crossfade", () => {
+  const p = R.flatten(R.add(R.add(R.empty(), video("a")), video("b")), (i) => memory[i]); // 4 + 2 + 5
+  assert.equal(R.total(p), 11);
+  assert.equal(R.total(p, 0.5), 11 - 2 * 0.5);
+  assert.equal(R.total([], 0.5), 0);
+  assert.equal(R.total(p.slice(0, 1), 0.5), 4);
+  assert.equal(R.length(p[1]), 2);
+});
+
+test("a piece shorter than twice the crossfade is named, with its segment", () => {
+  const p = R.flatten(R.add(R.add(R.empty(), video("a")), video("b")), (i) => memory[i]);
+  const bad = R.tooShort(p, 1.1);
+  assert.equal(bad?.index, 1);
+  assert.equal(bad?.piece.name, "a");
+  assert.equal(bad?.piece.segment, 1);
+  assert.equal(R.tooShort(p, 1), null);
+  assert.equal(R.tooShort(p, 0), null);
+  assert.equal(R.tooShort(p.slice(0, 1), 9), null);
 });

@@ -54,14 +54,12 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
   {
     title: "Reel",
     items: [
-      [[["R"]], "Add the active segment"],
-      [[["Shift", "R"]], "Add all segments"],
+      [[["R"]], "Add the open video, or remove it"],
       [[[mod, "Shift", "R"]], "Export the reel"],
-      [[["Alt", "←"], ["Alt", "→"]], "Move the piece earlier / later"],
-      [[["Alt", "["], ["Alt", "]"]], "Previous / next piece"],
-      [[["Alt", "U"]], "Update the piece from the segment"],
+      [[["Alt", "←"], ["Alt", "→"]], "Move the video earlier / later"],
+      [[["Alt", "["], ["Alt", "]"]], "Previous / next video"],
       [[["Alt", "C"]], "Crossfade on / off"],
-      [[["Alt", "Delete"]], "Remove the piece"],
+      [[["Alt", "Delete"]], "Remove the video"],
       [[["Alt", "Shift", "Delete"]], "Clear the reel"],
     ],
   },

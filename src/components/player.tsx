@@ -70,7 +70,8 @@ export function Player({
   onStatus,
   onOpen,
   onRetry,
-  onAddReel,
+  inReel,
+  onToggleReel,
 }: {
   ref: Ref<PlayerHandle>;
   open: OpenInfo | null;
@@ -86,8 +87,9 @@ export function Player({
   onStatus: (s: PlayerStatus) => void;
   onOpen: () => void;
   onRetry: () => void;
-  /** Add the active segment (or all of them) to the reel. */
-  onAddReel: (all: boolean) => void;
+  inReel: boolean;
+  /** Add the open video to the reel, or remove it. */
+  onToggleReel: () => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const pb = usePlayback(video, open, { status: onStatus, duration: onDuration });
@@ -429,8 +431,16 @@ export function Player({
                 <Plus />
               </Button>
             </Tooltip>
-            <Tooltip label={<>Add to reel <Kbd>R</Kbd> · all segments <Kbd>Shift</Kbd> <Kbd>R</Kbd></>}>
-              <Button variant="ghost" size="icon" aria-label="Add to reel" disabled={!ready} onClick={(e) => onAddReel(e.shiftKey)}>
+            <Tooltip label={<>{inReel ? "Remove from reel" : "Add to reel"} <Kbd>R</Kbd></>}>
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={inReel ? "Remove from reel" : "Add to reel"}
+                aria-pressed={inReel}
+                disabled={!ready}
+                className={cn(inReel && "bg-accent-subtle text-accent hover:bg-accent-subtle hover:text-accent")}
+                onClick={onToggleReel}
+              >
                 <ListPlus />
               </Button>
             </Tooltip>
