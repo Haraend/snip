@@ -1,27 +1,63 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 export type Level = "high" | "medium" | "low";
-export type Goal = { kind: "size"; mb: number } | { kind: "quality"; level: Level } | { kind: "copy" };
+export type Goal =
+  | { kind: "size"; mb: number }
+  | { kind: "quality"; level: Level }
+  | { kind: "crf"; value: number }
+  | { kind: "bitrate"; kbps: number }
+  | { kind: "copy" };
 export type Format = "mp4-h264" | "mp4-h265" | "mp4-av1" | "webm-vp9" | "gif" | "mp3" | "m4a";
-export type AudioSel = { kind: "mix" } | { kind: "mute" } | { kind: "track"; index: number };
-
-/** Saved between sessions (no selection). */
-export interface ExportPrefs {
-  goal: Goal;
-  resolution: string;
-  fps: string;
-  format: Format;
-  audio: "mix" | "mute";
+export type Speed = "fastest" | "balanced" | "smallest";
+export type Container = "mp4" | "mkv" | "webm" | "mov";
+export type AudioCodec = "auto" | "aac" | "opus" | "mp3" | "copy";
+export type Channels = "auto" | "mono" | "stereo";
+export interface Crop {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 }
 
-export interface ExportOptions {
-  start: number;
-  end: number;
+/** Everything about an export except the selection and the audio tracks. */
+export interface ExportSettings {
   goal: Goal;
   resolution: string;
   fps: string;
   format: Format;
-  audio: AudioSel;
+  speed: Speed;
+  /** "auto", "cpu" or an encoder name. */
+  encoder: string;
+  passes: 1 | 2;
+  width: number | null;
+  height: number | null;
+  rotate: 0 | 90 | 180 | 270;
+  flipH: boolean;
+  flipV: boolean;
+  crop: Crop | null;
+  audioCodec: AudioCodec;
+  audioKbps: number | null;
+  channels: Channels;
+  gainDb: number;
+  normalize: boolean;
+  container: Container | null;
+}
+
+export interface SavedPreset {
+  name: string;
+  settings: ExportSettings;
+}
+
+/** Saved between sessions (no selection). */
+export interface ExportPrefs extends ExportSettings {
+  presets: SavedPreset[];
+}
+
+export interface ExportOptions extends ExportSettings {
+  start: number;
+  end: number;
+  /** Audio tracks to include; empty is none. */
+  audio: number[];
   gpu: boolean;
 }
 
@@ -36,7 +72,6 @@ export interface Settings {
 
 export interface SizePreset {
   mb: number;
-  note: string;
 }
 
 export interface AppInfo {
@@ -139,6 +174,7 @@ export interface Summary {
 export interface PlanPreview {
   summary: Summary | null;
   ext: string | null;
+  command: string | null;
   error: string | null;
 }
 

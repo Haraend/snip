@@ -91,17 +91,17 @@ export function FfmpegSetup({
       </div>
     );
   }
-  const size = os === "windows" ? "about 120 MB" : os === "macos" ? "about 60 MB" : "about 45 MB";
+  const size = os === "windows" ? "≈ 120 MB" : os === "macos" ? "≈ 60 MB" : "≈ 45 MB";
   return (
     <div className="flex h-full flex-col items-center justify-center gap-4 p-8 text-center">
       <div className="flex size-8 items-center justify-center rounded-md border border-line text-fg-muted [&_svg]:size-4">
         <Wrench />
       </div>
       <div className="flex max-w-sm flex-col gap-1">
-        <div className="text-sm font-medium">Snip needs ffmpeg</div>
-        <div className="text-xs text-fg-muted">
-          ffmpeg is the free tool that reads and exports the video. Download a copy for Snip ({size}
-          {status?.downloadSource ? ` from ${status.downloadSource}` : ""}), or point Snip at one you already have.
+        <div className="text-sm font-medium">ffmpeg not found</div>
+        <div className="text-xs text-fg-muted tabular">
+          {size}
+          {status?.downloadSource ? ` · ${status.downloadSource}` : ""}
         </div>
       </div>
       {dl.busy ? (
@@ -111,7 +111,7 @@ export function FfmpegSetup({
           {status?.canDownload && (
             <Button variant="primary" onClick={() => void dl.start()}>
               <Download />
-              Download ffmpeg
+              Download
             </Button>
           )}
           <Button

@@ -5,7 +5,8 @@ import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, S
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ClipList } from "@/components/clip-list";
-import { DEFAULT_PREFS, ExportBar, type ExportHandle } from "@/components/export-bar";
+import { ExportBar, type ExportHandle } from "@/components/export-bar";
+import { DEFAULT_PREFS } from "@/lib/export-prefs";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
 import { SettingsPage } from "@/components/settings-page";
@@ -533,6 +534,8 @@ export default function App() {
               gpu={info?.settings.gpu ?? true}
               presets={info?.sizePresets ?? []}
               exportDir={exportDir}
+              outputDir={info?.settings.outputDir ?? null}
+              onExportDir={(dir) => info && saveSettings({ ...info.settings, outputDir: dir }).catch((e) => toast.error(errorText(e)))}
               ready={!!media}
               onExported={onExported}
             />

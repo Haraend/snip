@@ -1,7 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
-import { CircleCheck, Clipboard, ExternalLink, FolderOpen, X } from "lucide-react";
+import { CircleCheck, Clipboard, ExternalLink, FolderOpen, SlidersHorizontal, X } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { AudioTracksMenu } from "@/components/audio-tracks";
+import { ExportDialog } from "@/components/export-dialog";
 import type { Selection } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,36 +12,24 @@ import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
-  type AudioSel, api, type ClipEntry, errorText, type ExportEvent, type ExportOptions, type ExportPrefs, type ExportProgress,
-  type Format, fileUrl, type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
+  api, type ClipEntry, errorText, type ExportEvent, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
+  type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
-import { formatBitrate, formatMB, formatTime } from "@/lib/time";
+import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
+import { formatMB, formatTime } from "@/lib/time";
 import { formatEta } from "@/lib/utils";
 
 export interface ExportHandle {
   start(): void;
 }
 
-export const DEFAULT_PREFS: ExportPrefs = { goal: { kind: "size", mb: 10 }, resolution: "auto", fps: "auto", format: "mp4-h264", audio: "mix" };
-
-const FORMATS: { value: Format; label: string; help: string }[] = [
-  { value: "mp4-h264", label: "MP4 · H.264", help: "The safe choice. Discord plays it in the chat." },
-  { value: "mp4-h265", label: "MP4 · H.265", help: "Smaller than H.264 at the same quality; not every browser or app plays it." },
-  { value: "mp4-av1", label: "MP4 · AV1", help: "Smallest at the same quality, slowest to make; older devices may not play it." },
-  { value: "webm-vp9", label: "WebM · VP9", help: "VP9 with Opus audio. Good quality per MB, slower to make." },
-  { value: "gif", label: "GIF", help: "No sound, loops, large files. Best for a few seconds." },
-  { value: "mp3", label: "MP3 audio", help: "Just the sound." },
-  { value: "m4a", label: "M4A audio", help: "Just the sound, as AAC." },
-];
-const COPY_HELP = "No re-encode: instant and original quality, but cuts snap to the nearest keyframe before the in point.";
-
 const RESOLUTIONS = ["1440", "1080", "720", "480", "360"];
 const FRAME_RATES = ["60", "30", "24", "15"];
 
-function goalValue(g: ExportPrefs["goal"], presets: SizePreset[]): string {
+function goalValue(g: Goal, presets: SizePreset[]): string {
   if (g.kind === "size") return presets.some((p) => p.mb === g.mb) ? `size:${g.mb}` : "custom";
   if (g.kind === "quality") return `quality:${g.level}`;
-  return "copy";
+  return g.kind;
 }
 
 type Job = { id: string; progress: ExportProgress | null };
@@ -55,6 +45,8 @@ export function ExportBar({
   gpu,
   presets,
   exportDir,
+  outputDir,
+  onExportDir,
   ready,
   onExported,
 }: {
@@ -67,37 +59,39 @@ export function ExportBar({
   gpu: boolean;
   presets: SizePreset[];
   exportDir: string;
+  outputDir: string | null;
+  onExportDir: (dir: string | null) => void;
   ready: boolean;
   onExported: (o: Outcome) => void;
 }) {
-  const [audio, setAudio] = useState<AudioSel>({ kind: prefs.audio });
+  const [picked, setPicked] = useState<{ path: string | null; tracks: number[] }>({ path: null, tracks: [] });
   const [name, setName] = useState("");
   const [customMb, setCustomMb] = useState(prefs.goal.kind === "size" ? String(prefs.goal.mb) : "25");
   const [preview, setPreview] = useState<PlanPreview | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [result, setResult] = useState<Result | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const [dialog, setDialog] = useState(false);
   const jobRef = useRef<string | null>(null);
 
   const probe = media?.probe ?? null;
   const tracks = probe?.audio ?? [];
+  // Every track is ticked until the user changes it for this file.
+  const ticked = picked.path === media?.path ? picked.tracks : allTracks(probe);
+  const setTicked = (t: number[]) => setPicked({ path: media?.path ?? null, tracks: t });
   const unavailable = useMemo(() => new Map((tools?.formats ?? []).map((f) => [f.format, f.unavailable])), [tools]);
 
-  // A new file: fresh name and track choice.
+  // A new file: fresh name.
   useEffect(() => {
     setName(media?.defaultName ?? "");
-    setAudio({ kind: prefs.audio });
     setFailure(null);
   }, [media?.path]);
 
   const options: ExportOptions | null = useMemo(
-    () =>
-      media
-        ? { start: sel.start, end: sel.end, goal: prefs.goal, resolution: prefs.resolution, fps: prefs.fps, format: prefs.format, audio, gpu }
-        : null,
-    [media, sel.start, sel.end, prefs, audio, gpu],
+    () => (media ? { ...settingsOf(prefs), start: sel.start, end: sel.end, audio: ticked, gpu } : null),
+    // biome-ignore lint/correctness/useExhaustiveDependencies: `ticked` is derived from picked and media
+    [media, sel.start, sel.end, prefs, picked, gpu],
   );
-
   // Live plan preview (debounced).
   useEffect(() => {
     if (!media || !options || !ready) {
@@ -109,7 +103,7 @@ export function ExportBar({
       api
         .planExport(media.path, options)
         .then((p) => !stale && setPreview(p))
-        .catch((e) => !stale && setPreview({ summary: null, ext: null, error: errorText(e) }));
+        .catch((e) => !stale && setPreview({ summary: null, ext: null, command: null, error: errorText(e) }));
     }, 120);
     return () => {
       stale = true;
@@ -130,7 +124,7 @@ export function ExportBar({
         const outcome = e.outcome;
         setResult({ outcome, entry: null, copied: e.copied });
         onExported(outcome);
-        if (e.copied) toast.success("Copied to the clipboard", { description: "Ready to paste into Discord or a folder." });
+        if (e.copied) toast.success("Copied to clipboard", { description: outcome.output });
         else toast.success("Export finished", { description: outcome.output });
         if (outcome.note) toast.warning(outcome.note);
         api.clipEntry(outcome.output).then((entry) => setResult((r) => (r?.outcome.output === outcome.output ? { ...r, entry } : r))).catch(() => {});
@@ -145,18 +139,21 @@ export function ExportBar({
   }, [onExported]);
 
   const blocked = !media || !ready || !!job || !preview?.summary;
-  const start = useCallback(async () => {
-    if (blocked || !media || !options) return;
-    setFailure(null);
-    setResult(null);
-    try {
-      const id = await api.startExport(media.path, options, name || media.defaultName);
-      jobRef.current = id;
-      setJob({ id, progress: null });
-    } catch (e) {
-      setFailure(errorText(e));
-    }
-  }, [blocked, media, options, name]);
+  const start = useCallback(
+    async (goal?: Goal) => {
+      if (blocked || !media || !options) return;
+      setFailure(null);
+      setResult(null);
+      try {
+        const id = await api.startExport(media.path, goal ? { ...options, goal } : options, name || media.defaultName);
+        jobRef.current = id;
+        setJob({ id, progress: null });
+      } catch (e) {
+        setFailure(errorText(e));
+      }
+    },
+    [blocked, media, options, name],
+  );
   useImperativeHandle(ref, () => ({ start: () => void start() }), [start]);
 
   const setGoal = (v: string) => {
@@ -170,41 +167,61 @@ export function ExportBar({
   const goal = goalValue(prefs.goal, presets);
   const copy = prefs.goal.kind === "copy";
   const gif = prefs.format === "gif";
-  const audioOnly = prefs.format === "mp3" || prefs.format === "m4a";
+  const audioOnly = isAudioFormat(prefs.format);
   const video = probe?.video;
   const srcShort = video ? Math.min(video.width, video.height) : 0;
   const s = preview?.summary;
   const ext = preview?.ext ?? (copy ? "" : prefs.format === "webm-vp9" ? "webm" : gif ? "gif" : audioOnly ? prefs.format : "mp4");
-  const audioValue = audio.kind === "track" ? `track:${audio.index}` : audio.kind;
-  const formatHelp = copy ? COPY_HELP : FORMATS.find((f) => f.value === prefs.format)?.help;
+  const customSize = prefs.width != null || prefs.height != null;
+  const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
+  const allPresets = [...BUILTIN_PRESETS, ...prefs.presets];
+  const summary = summaryText(s, prefs.goal.kind, copy, gif);
 
   return (
     <div className="@container flex shrink-0 flex-col gap-2 border-t border-line px-3 py-2">
-      {result && (
-        <ResultRow result={result} onDismiss={() => setResult(null)} />
-      )}
+      {result && <ResultRow result={result} onDismiss={() => setResult(null)} />}
       <div className="flex flex-wrap items-center gap-2">
+        <Select value="" onValueChange={(v) => onPrefs({ ...prefs, ...allPresets.find((p) => p.name === v)?.settings })}>
+          <SelectTrigger className="w-24" aria-label="Preset">
+            <SelectValue placeholder="Presets" />
+          </SelectTrigger>
+          <SelectContent>
+            {BUILTIN_PRESETS.map((p) => (
+              <SelectItem key={p.name} value={p.name}>
+                {p.name}
+              </SelectItem>
+            ))}
+            {prefs.presets.length > 0 && <SelectSeparator />}
+            {prefs.presets.map((p) => (
+              <SelectItem key={p.name} value={p.name}>
+                {p.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Select value={goal} onValueChange={setGoal}>
-          <SelectTrigger className="w-40" aria-label="Goal">
-            <SelectValue />
+          <SelectTrigger className="w-32" aria-label="Goal">
+            {prefs.goal.kind === "crf" ? (
+              <span className="truncate">CRF {prefs.goal.value}</span>
+            ) : prefs.goal.kind === "bitrate" ? (
+              <span className="truncate">{prefs.goal.kbps} kbps</span>
+            ) : (
+              <SelectValue />
+            )}
           </SelectTrigger>
           <SelectContent>
             {presets.map((p) => (
-              <SelectItem key={p.mb} value={`size:${p.mb}`} description={p.note}>
+              <SelectItem key={p.mb} value={`size:${p.mb}`}>
                 Under {p.mb} MB
               </SelectItem>
             ))}
-            <SelectItem value="custom" description="Any size you type">
-              Custom size
-            </SelectItem>
+            <SelectItem value="custom">Custom size</SelectItem>
             <SelectSeparator />
             <SelectItem value="quality:high">High quality</SelectItem>
             <SelectItem value="quality:medium">Medium quality</SelectItem>
             <SelectItem value="quality:low">Low quality</SelectItem>
             <SelectSeparator />
-            <SelectItem value="copy" description="Instant; cuts snap to keyframes">
-              Original quality
-            </SelectItem>
+            <SelectItem value="copy">Original quality</SelectItem>
           </SelectContent>
         </Select>
         {goal === "custom" && (
@@ -223,79 +240,64 @@ export function ExportBar({
             <span className="text-xs text-fg-muted">MB</span>
           </div>
         )}
-        <Select value={prefs.format} onValueChange={(v) => onPrefs({ ...prefs, format: v as Format })} disabled={copy}>
+        <Select value={prefs.format} onValueChange={(v) => onPrefs({ ...prefs, format: v as Format, container: null })} disabled={copy}>
           <SelectTrigger className="w-32" aria-label="Format">
             {copy ? <span className="truncate">Same as source</span> : <SelectValue />}
           </SelectTrigger>
           <SelectContent>
             {FORMATS.map((f) => (
-              <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value)} description={unavailable.get(f.value) ?? f.help}>
+              <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value)} description={unavailable.get(f.value) ? NOT_IN_BUILD : undefined}>
                 {f.label}
               </SelectItem>
             ))}
           </SelectContent>
         </Select>
-        <Select value={prefs.resolution} onValueChange={(v) => onPrefs({ ...prefs, resolution: v })} disabled={copy || audioOnly}>
+        <Select
+          value={customSize ? "custom" : prefs.resolution}
+          onValueChange={(v) => onPrefs({ ...prefs, resolution: v, width: null, height: null })}
+          disabled={copy || audioOnly}
+        >
           <SelectTrigger className="w-24" aria-label="Resolution">
-            <SelectValue />
+            {customSize ? <span className="truncate tabular">{`${prefs.width ?? "auto"}×${prefs.height ?? "auto"}`}</span> : <SelectValue />}
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="auto" description={gif ? "480 px wide" : prefs.goal.kind === "size" ? "Lower when the size needs it" : "Same as the source"}>
-              Auto
-            </SelectItem>
+            <SelectItem value="auto">Auto</SelectItem>
             <SelectItem value="source">Source</SelectItem>
             {RESOLUTIONS.map((r) => (
               <SelectItem key={r} value={r} disabled={srcShort > 0 && Number(r) > srcShort}>
                 {r}p
               </SelectItem>
             ))}
+            {customSize && <SelectItem value="custom">Custom</SelectItem>}
           </SelectContent>
         </Select>
-        <Select value={prefs.fps} onValueChange={(v) => onPrefs({ ...prefs, fps: v })} disabled={copy || audioOnly}>
+        <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => onPrefs({ ...prefs, fps: v })} disabled={copy || audioOnly}>
           <SelectTrigger className="w-24" aria-label="Frame rate">
-            <SelectValue />
+            {customFps ? <span className="truncate tabular">{prefs.fps} fps</span> : <SelectValue />}
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="auto" description={gif ? "15 fps" : "Up to 60; lower when the size needs it"}>
-              Auto fps
-            </SelectItem>
+            <SelectItem value="auto">Auto fps</SelectItem>
             <SelectItem value="source">Source fps</SelectItem>
             {FRAME_RATES.map((f) => (
               <SelectItem key={f} value={f} disabled={!!video && Number(f) > Math.round(video.fps)}>
                 {f} fps
               </SelectItem>
             ))}
+            {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
           </SelectContent>
         </Select>
-        <Select
-          value={audioValue}
-          onValueChange={(v) => {
-            const next: AudioSel = v.startsWith("track:") ? { kind: "track", index: Number(v.slice(6)) } : { kind: v as "mix" | "mute" };
-            setAudio(next);
-            if (next.kind !== "track") onPrefs({ ...prefs, audio: next.kind });
-          }}
-          disabled={gif || tracks.length === 0}
-        >
-          <SelectTrigger className="w-32" aria-label="Audio">
-            {tracks.length === 0 || gif ? <span className="truncate">No audio</span> : <SelectValue />}
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="mix">{tracks.length > 1 ? `Mix ${tracks.length} tracks` : "Keep audio"}</SelectItem>
-            {tracks.length > 1 &&
-              tracks.map((t, i) => (
-                <SelectItem key={`${i}-${t.codec}`} value={`track:${i}`}>
-                  {t.title ? `Track ${i + 1} · ${t.title}` : `Track ${i + 1}`}
-                </SelectItem>
-              ))}
-            <SelectItem value="mute">Mute</SelectItem>
-          </SelectContent>
-        </Select>
+        <AudioTracksMenu className="w-32" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} />
+        <Tooltip label="Export settings">
+          <Button variant="ghost" size="icon" aria-label="Export settings" onClick={() => setDialog(true)}>
+            <SlidersHorizontal />
+          </Button>
+        </Tooltip>
       </div>
       {job ? (
         <ProgressRow job={job} onCancel={() => void api.cancelExport(job.id)} />
       ) : (
-        <div className="flex h-7 min-w-0 items-center gap-3">
-          <div className="min-w-0 flex-1 truncate text-xs text-fg-muted" title={[summaryText(s, prefs, copy, gif), formatHelp].filter(Boolean).join(" · ")}>
+        <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+          <div className="min-w-0 flex-1 basis-60 truncate text-xs text-fg-muted" title={summary}>
             {failure ? (
               <span className="text-danger" data-selectable>
                 {failure}
@@ -303,20 +305,17 @@ export function ExportBar({
             ) : preview?.error ? (
               <span className="text-warning">{preview.error}</span>
             ) : (
-              <>
-                <span className="text-fg tabular">{summaryText(s, prefs, copy, gif)}</span>
-                {formatHelp && <span className="hidden @3xl:inline"> · {formatHelp}</span>}
-              </>
+              <span className="text-fg tabular">{summary}</span>
             )}
           </div>
           {!failure && !preview?.error && s?.copyFits && !copy && (
-            <Tooltip label={`The selection is ${formatMB(s.copyBytes ?? 0)} as it is. Export it without re-encoding: instant, original quality, cut at keyframes.`}>
-              <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => onPrefs({ ...prefs, goal: { kind: "copy" } })}>
-                Fits as is
+            <Tooltip label={`Selection is ${formatMB(s.copyBytes ?? 0)} as is. Starts at the keyframe before the in point.`}>
+              <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
+                Export without re-encoding
               </Button>
             </Tooltip>
           )}
-          <div className="flex shrink-0 items-center">
+          <div className="ml-auto flex shrink-0 items-center">
             <Input
               className="w-36 rounded-r-none @2xl:w-48 @3xl:w-56"
               aria-label="File name"
@@ -329,7 +328,7 @@ export function ExportBar({
             <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
               .{ext || "…"}
             </span>
-            <Tooltip label={`Saved in ${exportDir}`}>
+            <Tooltip label={exportDir}>
               <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e)))}>
                 <FolderOpen />
               </Button>
@@ -342,22 +341,25 @@ export function ExportBar({
           </div>
         </div>
       )}
+      <ExportDialog
+        open={dialog}
+        onOpenChange={setDialog}
+        prefs={prefs}
+        onPrefs={onPrefs}
+        probe={probe}
+        tools={tools}
+        preview={preview}
+        tracks={ticked}
+        onTracks={setTicked}
+        name={name}
+        onName={setName}
+        ext={ext}
+        exportDir={exportDir}
+        outputDir={outputDir}
+        onExportDir={onExportDir}
+      />
     </div>
   );
-}
-
-function summaryText(s: PlanPreview["summary"] | undefined, prefs: ExportPrefs, copy: boolean, gif: boolean): string {
-  if (!s) return "";
-  const dims = s.width && s.height ? `${s.width}×${s.height}` : null;
-  const fps = s.fps ? `${Math.round(s.fps * 100) / 100} fps` : null;
-  const est = s.estimatedBytes != null ? `${s.estimateExact ? "≈" : "about"} ${formatMB(s.estimatedBytes)}` : null;
-  const rate = s.videoKbps != null ? formatBitrate(s.videoKbps + (s.audioKbps ?? 0)) : s.audioKbps != null && !dims ? `${s.audioKbps} kbps` : null;
-  const parts = copy
-    ? [dims, fps, est, "no re-encode"]
-    : gif
-      ? [dims, fps, "size depends on the content"]
-      : [dims, fps, prefs.goal.kind === "size" ? rate : null, est, s.encoder !== "CPU" && s.encoder ? s.encoder : null];
-  return parts.filter(Boolean).join(" · ");
 }
 
 function ProgressRow({ job, onCancel }: { job: Job; onCancel: () => void }) {
@@ -396,12 +398,12 @@ function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => voi
         </span>
         <span className="truncate text-2xs text-fg-muted tabular">
           {formatMB(o.size)} · {formatTime(o.length)}
-          {result.copied ? " · copied to the clipboard" : ""}
-          {o.retries > 0 ? ` · ${o.retries + 1} tries to fit` : ""}
+          {result.copied ? " · copied" : ""}
+          {o.retries > 0 ? ` · ${o.retries + 1} encodes` : ""}
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-1">
-        <Button size="sm" variant="secondary" onClick={act(() => api.copyFile(o.output), "Copied to the clipboard")}>
+        <Button size="sm" variant="secondary" onClick={act(() => api.copyFile(o.output), "Copied to clipboard")}>
           <Clipboard />
           <span className="hidden @lg:inline">Copy file</span>
         </Button>

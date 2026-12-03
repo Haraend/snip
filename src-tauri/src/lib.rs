@@ -545,6 +545,8 @@ async fn filmstrip(app: AppHandle, state: State<'_, AppState>, path: String, dur
 struct PlanPreview {
     summary: Option<plan::Summary>,
     ext: Option<&'static str>,
+    /// The ffmpeg command(s) the export will run.
+    command: Option<String>,
     error: Option<String>,
 }
 
@@ -572,8 +574,8 @@ async fn plan_export(state: State<'_, AppState>, path: String, options: ExportOp
     let probe = probe_for(&state, Path::new(&path)).await?;
     let caps = lock(&state.caps).clone();
     Ok(match plan::build(&probe, &options, &caps) {
-        Ok(p) => PlanPreview { ext: Some(p.ext), summary: Some(p.summary), error: None },
-        Err(e) => PlanPreview { summary: None, ext: None, error: Some(e) },
+        Ok(p) => PlanPreview { ext: Some(p.ext), command: Some(p.command_line(Path::new(&path), Path::new(&format!("output.{}", p.ext)))), summary: Some(p.summary), error: None },
+        Err(e) => PlanPreview { summary: None, ext: None, command: None, error: Some(e) },
     })
 }
 

@@ -7,11 +7,15 @@ export const Select = S.Root;
 export const SelectGroup = S.Group;
 export const SelectValue = S.Value;
 
+/** Shared with other controls that open a menu and should look like a select. */
+export const triggerClass =
+  "flex h-7 w-full items-center justify-between gap-2 rounded-md border border-line-strong bg-raised px-2 text-sm text-fg transition-colors hover:border-fg-faint disabled:pointer-events-none disabled:opacity-50 data-[placeholder]:text-fg-faint [&>span]:truncate";
+
 export function SelectTrigger({ className, children, ...props }: React.ComponentProps<typeof S.Trigger>) {
   return (
     <S.Trigger
       className={cn(
-        "flex h-7 w-full items-center justify-between gap-2 rounded-md border border-line-strong bg-raised px-2 text-sm text-fg transition-colors hover:border-fg-faint disabled:pointer-events-none disabled:opacity-50 data-[placeholder]:text-fg-faint [&>span]:truncate",
+        triggerClass,
         className,
       )}
       {...props}
