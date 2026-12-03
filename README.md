@@ -184,6 +184,15 @@ If none is found, the first-run screen offers **Download** (with progress and Ca
 
 These are third-party builds fetched over HTTPS. Snip does not check them against a pinned checksum; to use a build you trust, install ffmpeg yourself or point Snip at it with **Locate…**.
 
+## Network
+
+Snip connects to the internet in two cases, both started by a click:
+
+- **Download** (ffmpeg): fetches the archive from the source in the table above.
+- **Check for updates** (Settings, About): one HTTPS request to `api.github.com/repos/Haraend/snip/releases/latest`, sending only `User-Agent: Snip/<version>` and `Accept`. The release page opens in your browser on request. Nothing is downloaded or installed.
+
+Nothing runs in the background: no automatic update check, no telemetry, no analytics. Fonts and all other assets are bundled, and the window's content security policy allows no remote origins. Video is served to the player from a local port on 127.0.0.1. On Windows, the installer fetches the WebView2 runtime only if the system does not have it; that is the installer, not the app.
+
 ## Build
 
 Needs Rust, Node, pnpm and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system.

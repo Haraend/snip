@@ -275,6 +275,8 @@ export function srcUrl(m: MediaSrc) {
 
 export const fileUrl = (path: string) => convertFileSrc(path);
 
+export type UpdateStatus = { current: string; latest: string; available: boolean; url: string };
+
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
@@ -290,6 +292,7 @@ export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
   saveSettings: (settings: Settings) => invoke<AppInfo>("save_settings", { settings }),
   takePendingOpen: () => invoke<string[]>("take_pending_open"),
+  checkUpdate: () => invoke<UpdateStatus>("check_update"),
   toolsStatus: () => invoke<ToolsStatus>("tools_status"),
   installFfmpeg: () => invoke<void>("install_ffmpeg"),
   cancelInstall: () => invoke<void>("cancel_install"),

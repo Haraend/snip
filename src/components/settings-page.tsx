@@ -1,15 +1,99 @@
 import { open } from "@tauri-apps/plugin-dialog";
-import { Download, FolderOpen, FolderSearch, Keyboard, RotateCcw } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { Download, ExternalLink, FolderOpen, FolderSearch, Keyboard, RefreshCw, RotateCcw } from "lucide-react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { DownloadProgress, locateFfmpeg, useFfmpegDownload } from "@/components/ffmpeg-setup";
 import { Card, PageBody, PageHeader, Section } from "@/components/shell";
 import { Button } from "@/components/ui/button";
 import { SettingRow } from "@/components/ui/label";
-import { Badge } from "@/components/ui/misc";
+import { Badge, Spinner } from "@/components/ui/misc";
 import { Switch } from "@/components/ui/switch";
-import { api, type AppInfo, errorText, type Settings, type ToolsStatus } from "@/lib/api";
+import { Segmented } from "@/components/ui/tabs";
+import { parseHex, PRESETS, resolveAccent } from "@/lib/accent";
+import { api, type AppInfo, errorText, type Settings, type ToolsStatus, type UpdateStatus } from "@/lib/api";
+import { setAccentPref, type ThemePref, useAccent, useTheme } from "@/lib/theme";
+import { cn } from "@/lib/utils";
 
 const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel Quick Sync", videotoolbox: "VideoToolbox" };
+
+const THEMES: { value: ThemePref; label: string }[] = [
+  { value: "system", label: "System" },
+  { value: "dark", label: "Dark" },
+  { value: "light", label: "Light" },
+];
+
+const swatch = "size-5 shrink-0 rounded-full border border-line-strong";
+const swatchRing = "outline-offset-2 data-[on=true]:outline-2 data-[on=true]:outline-fg";
+
+function AccentPicker() {
+  const pref = useAccent();
+  const { resolved } = useTheme();
+  const custom = !PRESETS.some((p) => p.id === pref);
+  const customHex = parseHex(pref) ?? "#3e7bd8";
+  return (
+    <div className="flex flex-wrap items-center justify-end gap-2" role="radiogroup" aria-label="Accent colour">
+      {PRESETS.map((p) => (
+        <button
+          key={p.id}
+          type="button"
+          role="radio"
+          aria-checked={pref === p.id}
+          aria-label={p.name}
+          title={p.name}
+          data-on={pref === p.id}
+          className={cn(swatch, swatchRing)}
+          style={{ background: resolveAccent(p.id, resolved).accent }}
+          onClick={() => setAccentPref(p.id)}
+        />
+      ))}
+      <label
+        title="Custom"
+        data-on={custom}
+        className={cn("flex h-5 cursor-pointer items-center gap-1 rounded-full border border-line-strong py-0 pr-2 pl-0.5 text-xs text-fg-muted hover:text-fg has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-1 has-[:focus-visible]:outline-accent", swatchRing)}
+      >
+        <input
+          type="color"
+          aria-label="Custom colour"
+          value={customHex}
+          onChange={(e) => setAccentPref(e.target.value)}
+          className="size-4 shrink-0 cursor-pointer appearance-none rounded-full border-0 bg-transparent p-0 outline-none [&::-moz-color-swatch]:rounded-full [&::-moz-color-swatch]:border-0 [&::-webkit-color-swatch]:rounded-full [&::-webkit-color-swatch]:border-0 [&::-webkit-color-swatch-wrapper]:p-0"
+        />
+        <span className="tabular">{custom ? customHex : "Custom"}</span>
+      </label>
+    </div>
+  );
+}
+
+function UpdateRow({ version }: { version: string }) {
+  const [busy, setBusy] = useState(false);
+  const [res, setRes] = useState<UpdateStatus | string | null>(null);
+  const check = async () => {
+    setBusy(true);
+    try {
+      setRes(await api.checkUpdate());
+    } catch (e) {
+      setRes(errorText(e));
+    }
+    setBusy(false);
+  };
+  const text =
+    res == null ? `Version ${version}` : typeof res === "string" ? res : res.available ? `${res.latest} available` : `${version} · up to date`;
+  return (
+    <SettingRow title={<span className={cn("tabular", typeof res === "string" && "text-danger")} data-selectable>{text}</span>}>
+      {typeof res === "object" && res?.available && (
+        <Button size="sm" onClick={() => void openUrl(res.url).catch((e) => toast.error(errorText(e)))}>
+          <ExternalLink />
+          Release page
+        </Button>
+      )}
+      <Button size="sm" disabled={busy} onClick={() => void check()}>
+        {busy ? <Spinner /> : <RefreshCw />}
+        Check for updates
+      </Button>
+    </SettingRow>
+  );
+}
 
 export function SettingsPage({
   info,
@@ -30,6 +114,7 @@ export function SettingsPage({
     await onRecheck();
     toast.success("ffmpeg installed");
   });
+  const theme = useTheme();
   const hw = [...new Set((tools?.hardware ?? []).map((e) => HW_NAMES[e.split("_").pop() ?? ""] ?? e))];
 
   return (
@@ -37,6 +122,17 @@ export function SettingsPage({
       <PageHeader title="Settings" />
       <PageBody>
         <div className="mx-auto flex max-w-2xl flex-col gap-6">
+          <Section title="Appearance">
+            <Card>
+              <SettingRow title="Theme">
+                <Segmented value={theme.pref} onValueChange={theme.setPref} options={THEMES} />
+              </SettingRow>
+              <SettingRow title="Accent colour">
+                <AccentPicker />
+              </SettingRow>
+            </Card>
+          </Section>
+
           <Section title="Exports">
             <Card>
               <SettingRow title="Export folder" description={<span className="break-all" data-selectable>{info.exportDir}</span>}>
@@ -124,7 +220,7 @@ export function SettingsPage({
                   Show
                 </Button>
               </SettingRow>
-              <SettingRow title={`Version ${info.version}`} />
+              <UpdateRow version={info.version} />
             </Card>
           </Section>
         </div>
