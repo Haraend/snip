@@ -300,6 +300,29 @@ export interface FileFailure {
   message: string;
 }
 
+export type JobState = "waiting" | "running" | "done" | "failed" | "cancelled";
+
+/** One export in the queue. */
+export interface QueueJob {
+  id: string;
+  /** First output file name. */
+  name: string;
+  /** Settings in a few words. */
+  summary: string;
+  /** Files the job makes. */
+  items: number;
+  state: JobState;
+  outcomes?: Outcome[];
+  error?: string;
+  failures?: FileFailure[];
+  copied: boolean;
+}
+
+export interface QueueSnapshot {
+  jobs: QueueJob[];
+  paused: boolean;
+}
+
 export interface SavedFrame {
   name: string;
   path: string;
@@ -353,14 +376,22 @@ export const api = {
   planSegments: (path: string, ranges: Range[], options: ExportOptions) => invoke<PlanPreview[]>("plan_segments", { path, ranges, options }),
   planJoin: (pieces: Piece[], options: ExportOptions) => invoke<PlanPreview>("plan_join", { pieces, options }),
   missingFiles: (paths: string[]) => invoke<string[]>("missing_files", { paths }),
-  startExport: (path: string, options: ExportOptions, name: string) => invoke<string>("start_export", { path, options, name }),
-  startJoin: (pieces: Piece[], options: ExportOptions, name: string) => invoke<string>("start_join", { pieces, options, name }),
-  startSegments: (path: string, ranges: Range[], options: ExportOptions, name: string) =>
-    invoke<string>("start_segments", { path, ranges, options, name }),
+  startExport: (path: string, options: ExportOptions, name: string, summary: string) => invoke<string>("start_export", { path, options, name, summary }),
+  startJoin: (pieces: Piece[], options: ExportOptions, name: string, summary: string) => invoke<string>("start_join", { pieces, options, name, summary }),
+  startSegments: (path: string, ranges: Range[], options: ExportOptions, name: string, summary: string) =>
+    invoke<string>("start_segments", { path, ranges, options, name, summary }),
   planFiles: (paths: string[], options: FilesOptions) => invoke<PlanPreview[]>("plan_files", { paths, options }),
-  startFiles: (paths: string[], options: FilesOptions) => invoke<string>("start_files", { paths, options }),
+  startFiles: (paths: string[], options: FilesOptions, summary: string) => invoke<string>("start_files", { paths, options, summary }),
   saveFrame: (path: string, time: number) => invoke<SavedFrame>("save_frame", { path, time }),
-  cancelExport: (id: string) => invoke<void>("cancel_export", { id }),
+  queueList: () => invoke<QueueSnapshot>("queue_list"),
+  queueCancel: (id: string) => invoke<void>("queue_cancel", { id }),
+  queueRemove: (id: string) => invoke<void>("queue_remove", { id }),
+  queueMove: (id: string, dir: -1 | 1) => invoke<void>("queue_move", { id, dir }),
+  queueRetry: (id: string) => invoke<void>("queue_retry", { id }),
+  queuePause: (paused: boolean) => invoke<void>("queue_pause", { paused }),
+  queueClearFinished: () => invoke<void>("queue_clear_finished"),
+  requestQuit: () => invoke<void>("request_quit"),
+  quitApp: () => invoke<void>("quit_app"),
   copyFile: (path: string) => invoke<void>("copy_file", { path }),
   copyFiles: (paths: string[]) => invoke<void>("copy_files", { paths }),
   reveal: (path: string) => invoke<void>("reveal", { path }),

@@ -1,5 +1,6 @@
-import type { Format, PlanPreview } from "./api.ts";
+import type { Format, PlanPreview, QueueJob } from "./api.ts";
 import { isAudioFormat, NOT_IN_BUILD } from "./export-prefs.ts";
+import { canMove, canRetry, isFinished, outputs } from "./queue.ts";
 
 /**
  * Why a control is greyed out: one place that maps state to a few words of fact.
@@ -46,10 +47,9 @@ export function mixedAnyway(mode: "mix" | "separate", ticked: number, format: Fo
 }
 
 /** The Export button. */
-export function exportWhy(o: { media: boolean; ready: boolean; running: boolean; planning: boolean; error: string | null }): string | null {
+export function exportWhy(o: { media: boolean; ready: boolean; planning: boolean; error: string | null }): string | null {
   if (!o.media) return NO_VIDEO;
   if (!o.ready) return "ffmpeg isn't ready";
-  if (o.running) return "An export is running";
   if (o.error) return o.error;
   return o.planning ? "Still working out the plan" : null;
 }
@@ -74,3 +74,19 @@ export function audioReasons(o: { gif: boolean; sourceTracks: number; ticked: nu
 export function frameWhy(o: { copy: boolean; format: Format; aspect: string | null; fill: "crop" | "blur" }): string | null {
   return pictureWhy(o.copy, o.format) ?? (o.aspect == null ? NO_ASPECT : o.fill === "blur" ? "Not available with Blur fill" : null);
 }
+
+/** Moving a queued job: only waiting jobs move, and only past another waiting one. */
+export function moveWhy(jobs: QueueJob[], id: string, dir: -1 | 1): string | null {
+  const job = jobs.find((j) => j.id === id);
+  if (!job || job.state !== "waiting") return "Only waiting jobs move";
+  return canMove(jobs, id, dir) ? null : dir < 0 ? "Already first" : "Already last";
+}
+
+/** Retrying a queued job. */
+export const retryWhy = (job: QueueJob): string | null => (canRetry(job) ? null : "Only failed or cancelled jobs retry");
+
+/** Clearing the finished jobs from the queue. */
+export const clearFinishedWhy = (jobs: QueueJob[]): string | null => (jobs.some(isFinished) ? null : "No finished jobs");
+
+/** Copying, showing or opening what a job made. */
+export const noFilesWhy = (job: QueueJob): string | null => (outputs(job).length > 0 ? null : "No files made");

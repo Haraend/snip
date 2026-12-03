@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { normalizePref, resolveAccent } from "./accent";
+import { normalizePref, resolveAccent } from "./accent.ts";
 
 export type ThemePref = "system" | "dark" | "light";
 const KEY = "theme";
@@ -50,10 +50,17 @@ export function useAccent() {
 
 const CHANGED = "theme-pref";
 
-/** System -> dark -> light -> system; every useTheme follows. */
+/** What a mode is called in tooltips. */
+export const THEME_NAMES: Record<ThemePref, string> = { system: "System", light: "Light", dark: "Dark" };
+
+const NEXT: Record<ThemePref, ThemePref> = { system: "light", light: "dark", dark: "system" };
+
+/** The mode after `pref` in the cycle System, Light, Dark. */
+export const nextTheme = (pref: ThemePref): ThemePref => NEXT[pref];
+
+/** Steps the mode one along the cycle; every useTheme follows. */
 export function cycleTheme() {
-  const next: Record<ThemePref, ThemePref> = { system: "dark", dark: "light", light: "system" };
-  const pref = next[getThemePref()];
+  const pref = nextTheme(getThemePref());
   if (pref === "system") localStorage.removeItem(KEY);
   else localStorage.setItem(KEY, pref);
   applyTheme(pref);

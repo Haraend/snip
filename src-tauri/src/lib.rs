@@ -8,6 +8,7 @@ mod plan;
 mod preview;
 mod probe;
 mod proc;
+mod queue;
 mod settings;
 mod tools;
 mod update;
@@ -15,7 +16,7 @@ mod update;
 mod e2e;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ use library::{Cache, ClipMeta, FileStamp};
 use plan::{Caps, ExportOptions};
 use probe::Probe;
 use proc::RunError;
+use queue::FileFailure;
 use settings::Settings;
 use tools::Tools;
 
@@ -79,7 +81,7 @@ struct AppState {
     strip_gen: Arc<AtomicU64>,
     thumbs: Arc<Semaphore>,
     strips: Arc<Semaphore>,
-    exports: Mutex<HashMap<String, watch::Sender<bool>>>,
+    queue: Mutex<JobQueue>,
     install_cancel: Mutex<Option<Arc<AtomicBool>>>,
     media: tokio::sync::OnceCell<media::MediaServer>,
 }
@@ -729,12 +731,6 @@ struct ExportEvent {
     copied: bool,
 }
 
-#[derive(Serialize, Clone)]
-struct FileFailure {
-    name: String,
-    message: String,
-}
-
 impl ExportEvent {
     fn new(id: &str, state: &'static str) -> Self {
         ExportEvent { id: id.into(), state, progress: None, outcomes: vec![], error: None, log: None, failures: vec![], copied: false }
@@ -744,6 +740,7 @@ impl ExportEvent {
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
 /// One export job: a file, a join of pieces, or one file per range.
+#[derive(Clone)]
 enum Job {
     One { path: PathBuf, probe: Probe },
     Join { pieces: Vec<plan::Piece>, probes: Vec<Probe> },
@@ -752,14 +749,67 @@ enum Job {
     Files { files: Vec<(PathBuf, Result<Probe, String>)> },
 }
 
-async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptions, name: String) -> Res<String> {
-    let t = ffmpeg_tools(state)?;
+/// A queued job as it was when added: later edits and settings changes do not reach it.
+#[derive(Clone)]
+struct Spec {
+    job: Job,
+    options: ExportOptions,
+    caps: Caps,
+    tools: Tools,
+    out_dir: PathBuf,
+    ext: &'static str,
+    /// The names asked for: one stem, or one per file of a batch.
+    wanted: Vec<String>,
+    /// The stems reserved for the outputs.
+    stems: Vec<String>,
+    copy_on_finish: bool,
+}
+
+type JobQueue = queue::Queue<Arc<Spec>>;
+
+impl Spec {
+    /// Reserve output names that no file and no job in `taken` uses; the paths they will make.
+    fn reserve(&mut self, taken: &HashSet<PathBuf>) -> Vec<PathBuf> {
+        let wanted = match &self.job {
+            Job::One { .. } | Job::Join { .. } => queue::Wanted::One(&self.wanted[0]),
+            Job::Each { ranges, .. } => queue::Wanted::Numbered(&self.wanted[0], ranges.len()),
+            Job::Files { .. } => queue::Wanted::Each(&self.wanted),
+        };
+        let (stems, paths) = queue::reserve(&self.out_dir, self.ext, &wanted, taken, |p| p.exists());
+        self.stems = stems;
+        paths
+    }
+}
+
+fn emit_queue(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let snapshot = lock(&state.queue).snapshot();
+        let _ = app.emit("queue", snapshot);
+    }
+}
+
+/// Start the next waiting job when nothing runs and the queue is not paused.
+fn pump(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let next = lock(&state.queue).start_next();
+    if let Some((id, spec, cancel)) = next {
+        emit_queue(app);
+        tauri::async_runtime::spawn(run_job(app.clone(), id, spec, cancel));
+    }
+}
+
+/// Plan and snapshot a job, reserve its output names and queue it. Returns its id.
+async fn enqueue(app: AppHandle, state: &AppState, job: Job, options: ExportOptions, name: String, summary: String) -> Res<String> {
+    let tools = ffmpeg_tools(state)?;
     let caps = lock(&state.caps).clone();
     // Plan everything now so a bad option fails before any work starts.
     let ext = match &job {
         Job::One { probe, .. } => plan::build(probe, &options, &caps)?.ext,
         Job::Join { pieces, probes } => plan::build_join(pieces, &probes.iter().collect::<Vec<_>>(), &options, &caps)?.ext,
         Job::Each { probe, ranges, .. } => {
+            if ranges.is_empty() {
+                return Err("No segments".into());
+            }
             let mut ext = "mp4";
             for (i, r) in ranges.iter().enumerate() {
                 let o = ExportOptions { start: r.start, end: r.end, playback_speed: r.speed, volume: r.volume, ..options.clone() };
@@ -774,93 +824,119 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
     };
     let settings = lock(&state.settings).clone();
     let out_dir = settings.export_dir(state.videos_dir.as_deref(), &state.data_dir);
-    let stem = plan::sanitize_stem(&name, ext);
+    let wanted = match &job {
+        Job::Files { files } => files.iter().map(|(path, _)| plan::sanitize_stem(&plan::default_stem(path), ext)).collect(),
+        _ => vec![plan::sanitize_stem(&name, ext)],
+    };
+    let mut spec = Spec { job, options, caps, tools, out_dir, ext, wanted, stems: vec![], copy_on_finish: settings.copy_on_finish };
     let id = format!("job{}", NEXT_JOB.fetch_add(1, Ordering::Relaxed));
-    let work = state.cache.work_dir().join(&id);
-    let (tx, rx) = watch::channel(false);
-    lock(&state.exports).insert(id.clone(), tx);
-    let job_id = id.clone();
-    tauri::async_runtime::spawn(async move {
-        let emit = |e: ExportEvent| {
-            let _ = app.emit("export", e);
-        };
-        emit(ExportEvent::new(&job_id, "running"));
-        let mut last = Instant::now() - Duration::from_secs(1);
-        let mut on = |p: export::ExportProgress| {
-            if last.elapsed() >= Duration::from_millis(100) {
-                last = Instant::now();
-                emit(ExportEvent { progress: Some(p), ..ExportEvent::new(&job_id, "running") });
-            }
-        };
-        let mut failures = Vec::new();
-        let (outcomes, stopped, count) = match &job {
-            Job::One { path, probe } => match export::run(&t.ffmpeg, &caps, path, probe, &options, &out_dir, &stem, &work, rx, &mut on).await {
-                Ok(o) => (vec![o], None, 1),
-                Err(e) => (vec![], Some((0, e)), 1),
-            },
-            Job::Join { pieces, probes } => match export::run_join(&t.ffmpeg, &caps, pieces, probes, &options, &out_dir, &stem, &work, rx, &mut on).await {
-                Ok(o) => (vec![o], None, 1),
-                Err(e) => (vec![], Some((0, e)), 1),
-            },
-            Job::Each { path, probe, ranges } => {
-                let list: Vec<export::Segment> = ranges.iter().map(|r| export::Segment { start: r.start, end: r.end, speed: r.speed, volume: r.volume }).collect();
-                let r = export::run_segments(&t.ffmpeg, &caps, path, probe, &options, &list, &out_dir, &stem, &work, rx, &mut on).await;
-                (r.outcomes, r.stopped, list.len())
-            }
-            Job::Files { files } => {
-                let items: Vec<export::BatchItem> = files
-                    .iter()
-                    .map(|(path, probe)| export::BatchItem {
-                        input: path,
-                        probe: probe.as_ref().map_err(|e| e.clone()),
-                        start: 0.0,
-                        end: probe.as_ref().map_or(0.0, |p| p.duration),
-                        stem: plan::sanitize_stem(&plan::default_stem(path), ext),
-                        speed: None,
-                        volume: None,
-                    })
-                    .collect();
-                let r = export::run_items(&t.ffmpeg, &caps, &items, &options, &out_dir, &work, true, rx, &mut on).await;
-                let name = |i: usize| files[i].0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                failures = r.failed.into_iter().map(|(i, message)| FileFailure { name: name(i), message }).collect();
-                (r.outcomes, r.stopped, files.len())
-            }
-        };
-        if let Some(state) = app.try_state::<AppState>() {
-            lock(&state.exports).remove(&job_id);
-        }
-        let _ = app.asset_protocol_scope().allow_directory(&out_dir, false);
-        emit(match stopped {
-            None if outcomes.is_empty() && !failures.is_empty() => {
-                let error = failures.iter().map(|f| format!("{}: {}", f.name, f.message)).collect::<Vec<_>>().join("; ");
-                ExportEvent { error: Some(error), failures, ..ExportEvent::new(&job_id, "failed") }
-            }
-            None => {
-                let paths: Vec<PathBuf> = outcomes.iter().map(|o| o.output.clone()).collect();
-                let copied = settings.copy_on_finish && copy_on_main(&app, paths).await.is_ok();
-                ExportEvent { outcomes, failures, copied, ..ExportEvent::new(&job_id, "done") }
-            }
-            Some((_, RunError::Cancelled)) => ExportEvent { outcomes, ..ExportEvent::new(&job_id, "cancelled") },
-            Some((i, RunError::Failed { message, log })) => {
-                let error = if count > 1 { format!("File {} of {count}: {message}", i + 1) } else { message };
-                ExportEvent { outcomes, error: Some(error), log: (!log.is_empty()).then_some(log), ..ExportEvent::new(&job_id, "failed") }
-            }
-        });
-    });
+    {
+        let mut q = lock(&state.queue);
+        let paths = spec.reserve(&q.reserved());
+        let name = paths.first().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        q.add(id.clone(), queue::Meta { name, summary, items: paths.len() }, paths, Arc::new(spec));
+    }
+    emit_queue(&app);
+    pump(&app);
     Ok(id)
 }
 
-#[tauri::command]
-async fn start_export(app: AppHandle, state: State<'_, AppState>, path: String, options: ExportOptions, name: String) -> Res<String> {
-    let probe = probe_for(&state, Path::new(&path)).await?;
-    launch(app, &state, Job::One { path: PathBuf::from(path), probe }, options, name).await
+/// Run one queued job to its end, record it and start the next.
+async fn run_job(app: AppHandle, id: String, spec: Arc<Spec>, cancel: watch::Receiver<bool>) {
+    let Spec { job, options, caps, tools: t, out_dir, ext: _, wanted: _, stems, copy_on_finish } = &*spec;
+    let work = match app.try_state::<AppState>() {
+        Some(state) => state.cache.work_dir().join(&id),
+        None => return,
+    };
+    let emit = |e: ExportEvent| {
+        let _ = app.emit("export", e);
+    };
+    emit(ExportEvent::new(&id, "running"));
+    let mut last = Instant::now() - Duration::from_secs(1);
+    let mut on = |p: export::ExportProgress| {
+        if last.elapsed() >= Duration::from_millis(100) {
+            last = Instant::now();
+            emit(ExportEvent { progress: Some(p), ..ExportEvent::new(&id, "running") });
+        }
+    };
+    let mut failures = Vec::new();
+    let (outcomes, stopped, count) = match job {
+        Job::One { path, probe } => match export::run(&t.ffmpeg, caps, path, probe, options, out_dir, &stems[0], &work, cancel, &mut on).await {
+            Ok(o) => (vec![o], None, 1),
+            Err(e) => (vec![], Some((0, e)), 1),
+        },
+        Job::Join { pieces, probes } => match export::run_join(&t.ffmpeg, caps, pieces, probes, options, out_dir, &stems[0], &work, cancel, &mut on).await {
+            Ok(o) => (vec![o], None, 1),
+            Err(e) => (vec![], Some((0, e)), 1),
+        },
+        Job::Each { path, probe, ranges } => {
+            let list: Vec<export::Segment> = ranges.iter().map(|r| export::Segment { start: r.start, end: r.end, speed: r.speed, volume: r.volume }).collect();
+            let r = export::run_segments(&t.ffmpeg, caps, path, probe, options, &list, out_dir, &stems[0], &work, cancel, &mut on).await;
+            (r.outcomes, r.stopped, list.len())
+        }
+        Job::Files { files } => {
+            let items: Vec<export::BatchItem> = files
+                .iter()
+                .zip(stems)
+                .map(|((path, probe), stem)| export::BatchItem {
+                    input: path,
+                    probe: probe.as_ref().map_err(|e| e.clone()),
+                    start: 0.0,
+                    end: probe.as_ref().map_or(0.0, |p| p.duration),
+                    stem: stem.clone(),
+                    speed: None,
+                    volume: None,
+                })
+                .collect();
+            let r = export::run_items(&t.ffmpeg, caps, &items, options, out_dir, &work, true, cancel, &mut on).await;
+            let name = |i: usize| files[i].0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            failures = r.failed.into_iter().map(|(i, message)| FileFailure { name: name(i), message }).collect();
+            (r.outcomes, r.stopped, files.len())
+        }
+    };
+    let _ = app.asset_protocol_scope().allow_directory(out_dir, false);
+    let event = match stopped {
+        None if outcomes.is_empty() && !failures.is_empty() => {
+            let error = failures.iter().map(|f| format!("{}: {}", f.name, f.message)).collect::<Vec<_>>().join("; ");
+            ExportEvent { error: Some(error), failures, ..ExportEvent::new(&id, "failed") }
+        }
+        None => {
+            let paths: Vec<PathBuf> = outcomes.iter().map(|o| o.output.clone()).collect();
+            let copied = *copy_on_finish && copy_on_main(&app, paths).await.is_ok();
+            ExportEvent { outcomes, failures, copied, ..ExportEvent::new(&id, "done") }
+        }
+        Some((_, RunError::Cancelled)) => ExportEvent { outcomes, ..ExportEvent::new(&id, "cancelled") },
+        Some((i, RunError::Failed { message, log })) => {
+            let error = if count > 1 { format!("File {} of {count}: {message}", i + 1) } else { message };
+            ExportEvent { outcomes, error: Some(error), log: (!log.is_empty()).then_some(log), ..ExportEvent::new(&id, "failed") }
+        }
+    };
+    let state = match event.state {
+        "done" => queue::State::Done,
+        "cancelled" => queue::State::Cancelled,
+        _ => queue::State::Failed,
+    };
+    let ended = queue::Ended { outcomes: event.outcomes.clone(), error: event.error.clone(), failures: event.failures.clone(), copied: event.copied };
+    if let Some(s) = app.try_state::<AppState>() {
+        lock(&s.queue).finish(&id, state, ended);
+    }
+    emit(event);
+    emit_queue(&app);
+    pump(&app);
 }
 
-/// Join `pieces` (of one or more files) into one output.
+/// Add a one-file export to the queue.
 #[tauri::command]
-async fn start_join(app: AppHandle, state: State<'_, AppState>, pieces: Vec<plan::Piece>, options: ExportOptions, name: String) -> Res<String> {
+async fn start_export(app: AppHandle, state: State<'_, AppState>, path: String, options: ExportOptions, name: String, summary: String) -> Res<String> {
+    let probe = probe_for(&state, Path::new(&path)).await?;
+    enqueue(app, &state, Job::One { path: PathBuf::from(path), probe }, options, name, summary).await
+}
+
+/// Add a join of `pieces` (of one or more files) into one output to the queue.
+#[tauri::command]
+async fn start_join(app: AppHandle, state: State<'_, AppState>, pieces: Vec<plan::Piece>, options: ExportOptions, name: String, summary: String) -> Res<String> {
     let probes = probes_for(&state, &pieces).await?;
-    launch(app, &state, Job::Join { pieces, probes }, options, name).await
+    enqueue(app, &state, Job::Join { pieces, probes }, options, name, summary).await
 }
 
 /// Which of `paths` no longer exist.
@@ -869,18 +945,18 @@ fn missing_files(paths: Vec<String>) -> Vec<String> {
     paths.into_iter().filter(|p| !Path::new(p).is_file()).collect()
 }
 
-/// One output per range of `path`, named `<name>-1`, `<name>-2`, …
+/// Queue one output per range of `path`, named `<name>-1`, `<name>-2`, …
 #[tauri::command]
-async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, mut options: ExportOptions, name: String) -> Res<String> {
+async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, mut options: ExportOptions, name: String, summary: String) -> Res<String> {
     // Speed and volume belong to each range here.
     (options.playback_speed, options.volume) = (None, None);
     let probe = probe_for(&state, Path::new(&path)).await?;
-    launch(app, &state, Job::Each { path: PathBuf::from(path), probe, ranges }, options, name).await
+    enqueue(app, &state, Job::Each { path: PathBuf::from(path), probe, ranges }, options, name, summary).await
 }
 
-/// One output per file, each whole, named `<name>-clip`; the size goal applies to each.
+/// Queue one output per file, each whole, named `<name>-clip`; the size goal applies to each.
 #[tauri::command]
-async fn start_files(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>, options: ExportOptions) -> Res<String> {
+async fn start_files(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>, options: ExportOptions, summary: String) -> Res<String> {
     if paths.is_empty() {
         return Err("No files selected".into());
     }
@@ -889,7 +965,7 @@ async fn start_files(app: AppHandle, state: State<'_, AppState>, paths: Vec<Stri
         let probe = probe_for(&state, Path::new(&path)).await.map_err(|e| e.to_string());
         files.push((PathBuf::from(path), probe));
     }
-    launch(app, &state, Job::Files { files }, options, String::new()).await
+    enqueue(app, &state, Job::Files { files }, options, String::new(), summary).await
 }
 
 /// Save the frame at `time` seconds as a PNG in the export folder. Returns the file and whether
@@ -932,13 +1008,92 @@ struct SavedFrame {
     copied: bool,
 }
 
+// ---------- the queue ----------
+
 #[tauri::command]
-fn cancel_export(state: State<'_, AppState>, id: String) {
-    if let Some(tx) = lock(&state.exports).get(&id) {
-        let _ = tx.send(true);
+fn queue_list(state: State<'_, AppState>) -> queue::Snapshot {
+    lock(&state.queue).snapshot()
+}
+
+/// Cancel a waiting job, or stop the running one (its partial files are removed).
+#[tauri::command]
+fn queue_cancel(app: AppHandle, state: State<'_, AppState>, id: String) {
+    if lock(&state.queue).cancel(&id) == queue::Cancel::Dropped {
+        emit_queue(&app);
     }
 }
 
+/// Drop a finished job from the list.
+#[tauri::command]
+fn queue_remove(app: AppHandle, state: State<'_, AppState>, id: String) {
+    if lock(&state.queue).remove(&id) {
+        emit_queue(&app);
+    }
+}
+
+/// Move a waiting job up (-1) or down (1) among the waiting ones.
+#[tauri::command]
+fn queue_move(app: AppHandle, state: State<'_, AppState>, id: String, dir: i32) {
+    if lock(&state.queue).move_by(&id, dir) {
+        emit_queue(&app);
+    }
+}
+
+/// Put a failed or cancelled job back in the line, with output names reserved afresh.
+#[tauri::command]
+fn queue_retry(app: AppHandle, state: State<'_, AppState>, id: String) {
+    {
+        let mut q = lock(&state.queue);
+        let taken = q.reserved();
+        let Some(e) = q.entry_mut(&id).filter(|e| matches!(e.state, queue::State::Failed | queue::State::Cancelled)) else { return };
+        let mut spec = (*e.job).clone();
+        e.reserved = spec.reserve(&taken);
+        e.job = Arc::new(spec);
+        q.retry(&id);
+    }
+    emit_queue(&app);
+    pump(&app);
+}
+
+/// Pause (the running job finishes, nothing new starts) or resume the queue.
+#[tauri::command]
+fn queue_pause(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    lock(&state.queue).set_paused(paused);
+    emit_queue(&app);
+    pump(&app);
+}
+
+#[tauri::command]
+fn queue_clear_finished(app: AppHandle, state: State<'_, AppState>) {
+    lock(&state.queue).clear_finished();
+    emit_queue(&app);
+}
+
+/// Close the window; with jobs waiting or running the UI is asked to confirm first.
+#[tauri::command]
+fn request_quit(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.close();
+    }
+}
+
+/// Stop every job (partial files are removed) and exit.
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
+    {
+        let mut q = lock(&state.queue);
+        q.set_paused(true);
+        q.cancel_all();
+    }
+    for _ in 0..100 {
+        if !lock(&state.queue).is_running() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    app.exit(0);
+    Ok(())
+}
 // ---------- files ----------
 
 /// Clipboard access runs on the main thread (required by macOS' pasteboard, harmless elsewhere).
@@ -996,6 +1151,16 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        // Jobs waiting or running: the UI asks before the window goes.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if app.try_state::<AppState>().is_some_and(|s| lock(&s.queue).unfinished() > 0) {
+                    api.prevent_close();
+                    let _ = app.emit("quit-requested", ());
+                }
+            }
+        })
         .setup(move |app| {
             let config_file = app.path().app_config_dir()?.join("settings.json");
             // Carry settings over from the identifier used before 0.3.0.
@@ -1028,7 +1193,7 @@ pub fn run() {
                 strip_gen: Arc::default(),
                 thumbs: Arc::new(Semaphore::new((cpus / 2).clamp(2, 4))),
                 strips: Arc::new(Semaphore::new((cpus / 2).clamp(2, 6))),
-                exports: Mutex::new(HashMap::new()),
+                queue: Mutex::new(JobQueue::default()),
                 install_cancel: Mutex::new(None),
                 media: tokio::sync::OnceCell::new(),
             });
@@ -1060,7 +1225,15 @@ pub fn run() {
             start_segments,
             start_files,
             save_frame,
-            cancel_export,
+            queue_list,
+            queue_cancel,
+            queue_remove,
+            queue_move,
+            queue_retry,
+            queue_pause,
+            queue_clear_finished,
+            request_quit,
+            quit_app,
             copy_file,
             copy_files,
             reveal,

@@ -1,4 +1,3 @@
-import { listen } from "@tauri-apps/api/event";
 import { CircleCheck, Clipboard, ExternalLink, FolderOpen, Gauge, Film, Monitor, SlidersHorizontal, Target, X } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -11,21 +10,23 @@ import { TransitionMenu } from "@/components/transition-menu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
-import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Segmented } from "@/components/ui/tabs";
 import { Tooltip, Why } from "@/components/ui/tooltip";
+import { FileActions, fileName, run } from "@/components/file-actions";
+import { JobProgress } from "@/components/job-progress";
 import {
-  api, type ClipEntry, errorText, type ExportEvent, type FileFailure, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
-  type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
+  api, errorText, type ExportOptions, type ExportPrefs, type Format, fileUrl, type Goal,
+  type MediaInfo, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { FRAME_DEFAULT, type Frame, nudgeFrame, zoomFrame } from "@/lib/frame";
 import { allTracks, ASPECTS, BUILTIN_PRESETS, cycleAspect, cycleStyle, effectCount, effectiveEffects, effectiveTransition, exportOptions, FORMATS, filesOptions, isAudioFormat, isLossless, LOSSLESS, resolvedFps, resolvedResolution, summaryText, tickedCount, withAspect } from "@/lib/export-prefs";
 import { COPY_WHY, exportWhy, frameWhy, NO_ASPECT, formatItemWhy, formatWhy, fpsItemWhy, mixedAnyway, NO_VIDEO, pictureWhy, resolutionItemWhy, separateWhy, tracksWhy } from "@/lib/reasons";
 import { explainPiece, flatten, length as pieceLength, type Reel, toPieces, total as reelTotal } from "@/lib/reel";
+import { jobSummary, queuedLabel, type Result, runningJob, waiting } from "@/lib/queue";
+import type { QueueState } from "@/lib/use-queue";
 import { activeOf, batchEstimate, combinePreviews, isAltered, type Segments, toRanges } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
-import { formatEta } from "@/lib/utils";
 
 export interface ExportHandle {
   start(): void;
@@ -86,9 +87,6 @@ function goalValue({ goal: g, ...s }: ExportPrefs, presets: SizePreset[]): strin
   return g.kind;
 }
 
-type Job = { id: string; progress: ExportProgress | null };
-type Result = { outcomes: Outcome[]; entry: ClipEntry | null; copied: boolean; failures: FileFailure[] };
-
 export function ExportBar({
   ref,
   media,
@@ -102,7 +100,8 @@ export function ExportBar({
   outputDir,
   onExportDir,
   ready,
-  onExported,
+  queue,
+  onOpenQueue,
   reel,
   reelSegments,
   missing,
@@ -124,7 +123,9 @@ export function ExportBar({
   outputDir: string | null;
   onExportDir: (dir: string | null) => void;
   ready: boolean;
-  onExported: (o: Outcome) => void;
+  /** The export queue and what the last job left. */
+  queue: QueueState;
+  onOpenQueue: () => void;
   reel: Reel;
   /** The current segments of each reel video, by path. */
   reelSegments: Record<string, Segments>;
@@ -141,13 +142,10 @@ export function ExportBar({
   const [name, setName] = useState("");
   const [customMb, setCustomMb] = useState(prefs.goal.kind === "size" ? String(prefs.goal.mb) : "25");
   const [preview, setPreview] = useState<PlanPreview | null>(null);
-  const [job, setJob] = useState<Job | null>(null);
-  const [result, setResult] = useState<Result | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
+  const { result, setResult, failure, setFailure, clearNotes } = queue;
   const [dialog, setDialog] = useState(false);
   const [tracksOpen, setTracksOpen] = useState(false);
   const nameInput = useRef<HTMLInputElement>(null);
-  const jobRef = useRef<string | null>(null);
 
   const [mode, setMode] = useState<Mode>(loadMode);
   const [batch, setBatch] = useState<PlanPreview[] | null>(null);
@@ -264,98 +262,48 @@ export function ExportBar({
     };
   }, [reelCount, ready, reelMissing, reelPieces, reelOptions]);
   const reelProblem = reelMissing ? `${reelMissing.name} not found` : reelPreview?.error ? explainPiece(reelPreview.error, flat) : null;
-  const reelBusy = !ready ? "ffmpeg is not ready" : job ? "Export running" : !reelPreview?.summary && !reelProblem ? "Working out the plan" : null;
+  const reelBusy = !ready ? "ffmpeg is not ready" : !reelPreview?.summary && !reelProblem ? "Working out the plan" : null;
   const reelBlocked = !!reelBusy || !!reelProblem;
   const startReel = useCallback(async () => {
     if (reelBlocked) return;
-    setFailure(null);
-    setResult(null);
+    clearNotes();
     try {
-      const id = await api.startJoin(reelPieces, reelOptions, "reel");
-      jobRef.current = id;
-      setJob({ id, progress: null });
+      await api.startJoin(reelPieces, reelOptions, "reel", jobSummary(reelPreview?.summary, reelOptions));
     } catch (e) {
       setFailure(errorText(e));
     }
-  }, [reelBlocked, reelPieces, reelOptions]);
+  }, [reelBlocked, reelPieces, reelOptions, reelPreview, clearNotes, setFailure]);
 
-  useEffect(() => {
-    const un = listen<ExportEvent>("export", async ({ payload: e }) => {
-      if (e.id !== jobRef.current) return;
-      if (e.state === "running") {
-        setJob({ id: e.id, progress: e.progress ?? null });
-        return;
-      }
-      jobRef.current = null;
-      setJob(null);
-      const outcomes = e.outcomes ?? [];
-      const failures = e.failures ?? [];
-      const first = outcomes[0];
-      if (first || failures.length > 0) setResult({ outcomes, entry: null, copied: e.copied, failures });
-      if (first) {
-        onExported(first);
-        if (outcomes.length === 1) {
-          api.clipEntry(first.output).then((entry) => setResult((r) => (r?.outcomes[0]?.output === first.output ? { ...r, entry } : r))).catch(() => {});
-        }
-      }
-      if (e.state === "done" && first) {
-        const what = outcomes.length > 1 ? `${outcomes.length} files` : first.output;
-        if (e.copied) toast.success(outcomes.length > 1 ? "Copied files to clipboard" : "Copied to clipboard", { description: what });
-        else toast.success("Export finished", { description: what });
-        for (const o of outcomes) if (o.note) toast.warning(o.note);
-        if (failures.length > 0) toast.error(`${failures.length} failed`, { description: failures.map((f) => `${f.name}: ${f.message}`).join("\n") });
-      } else if (e.state === "failed" && failures.length > 0) {
-        toast.error(`${failures.length} failed`, { description: failures.map((f) => `${f.name}: ${f.message}`).join("\n") });
-      } else if (e.state === "failed") {
-        setFailure(e.error ?? "Export failed");
-        toast.error("Export failed", { description: e.error });
-      }
-    });
-    return () => {
-      void un.then((f) => f());
-    };
-  }, [onExported]);
-
-  const blocked = !media || !ready || !!job || !preview?.summary;
-  const blockedWhy = blocked ? exportWhy({ media: !!media, ready, running: !!job, planning: !preview?.summary, error: preview?.error ?? null }) : null;
+  const blocked = !media || !ready || !preview?.summary;
+  const blockedWhy = blocked ? exportWhy({ media: !!media, ready, planning: !preview?.summary, error: preview?.error ?? null }) : null;
   const start = useCallback(
     async (goal?: Goal) => {
       if (blocked || !media || !options) return;
-      setFailure(null);
-      setResult(null);
+      clearNotes();
       const o = goal ? buildOptions({ ...prefs, goal }, { copy: goal.kind === "copy", tools }) : options;
       const n = name || media.defaultName;
+      const summary = jobSummary(preview?.summary, o);
       try {
-        const id = !multi
-          ? await api.startExport(media.path, o, n)
-          : joined
-            ? await api.startJoin(pieces, o, n)
-            : await api.startSegments(media.path, ranges, o, n);
-        jobRef.current = id;
-        setJob({ id, progress: null });
+        if (!multi) await api.startExport(media.path, o, n, summary);
+        else if (joined) await api.startJoin(pieces, o, n, summary);
+        else await api.startSegments(media.path, ranges, o, n, summary);
       } catch (e) {
         setFailure(errorText(e));
       }
     },
-    [blocked, media, options, name, multi, joined, pieces, ranges, buildOptions, prefs, tools],
+    [blocked, media, options, name, multi, joined, pieces, ranges, buildOptions, prefs, tools, preview, clearNotes, setFailure],
   );
   const startFiles = useCallback(
     async (paths: string[]) => {
-      if (jobRef.current) {
-        toast.error("An export is already running");
-        return;
-      }
-      setFailure(null);
-      setResult(null);
+      clearNotes();
       try {
-        const id = await api.startFiles(paths, filesOptions(prefs, caps, gpu));
-        jobRef.current = id;
-        setJob({ id, progress: null });
+        const o = filesOptions(prefs, caps, gpu);
+        await api.startFiles(paths, o, jobSummary(null, o, paths.length));
       } catch (e) {
         setFailure(errorText(e));
       }
     },
-    [prefs, gpu, caps],
+    [prefs, gpu, caps, clearNotes, setFailure],
   );
   const openFolder = useCallback(() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e))), [exportDir]);
   const resultRef = useRef(result);
@@ -378,7 +326,10 @@ export function ExportBar({
       },
       openSettings: () => setDialog(true),
       openFolder,
-      cancel: () => jobRef.current && void api.cancelExport(jobRef.current),
+      cancel: () => {
+        const r = runningJob(queue.jobs);
+        if (r) void api.queueCancel(r.id);
+      },
       focusName: () => {
         nameInput.current?.focus();
         nameInput.current?.select();
@@ -421,7 +372,7 @@ export function ExportBar({
       },
     }),
     // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef is read at call time
-    [start, startFiles, startReel, openFolder, multi, joined, chooseMode, onPrefs, prefs, onToggleFrame, reelCount, unavailableTransitions, copy, tracks.length, ticked],
+    [start, startFiles, startReel, queue.jobs, openFolder, multi, joined, chooseMode, onPrefs, prefs, onToggleFrame, reelCount, unavailableTransitions, copy, tracks.length, ticked],
   );
 
   const setGoal = (v: string) => {
@@ -688,66 +639,63 @@ export function ExportBar({
           onOpenChange={setTracksOpen}
         />
       </div>
-      {job ? (
-        <ProgressRow job={job} onCancel={() => void api.cancelExport(job.id)} />
-      ) : (
-        <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-          <div className="min-w-0 flex-1 basis-48 truncate text-xs text-fg-muted" title={summary}>
-            {failure ? (
-              <span className="text-danger" data-selectable>
-                {failure}
-              </span>
-            ) : preview?.error ? (
-              <span className="text-warning">{preview.error}</span>
-            ) : (
-              <span className="text-fg tabular">{summary}</span>
-            )}
-          </div>
-          {!failure && !preview?.error && s?.copyFits && !copy && !changesPicture && (
-            <Tooltip label={<>{multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>E</Kbd></>}>
-              <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
-                No re-encode
-              </Button>
-            </Tooltip>
-          )}
-          <div className="ml-auto flex shrink-0 items-center">
-            <Why reason={media ? null : NO_VIDEO}>
-              <Input
-                ref={nameInput}
-                className="w-36 rounded-r-none @3xl:w-48"
-                aria-label="File name"
-                title="File name (F2)"
-                value={name}
-                placeholder={media?.defaultName ?? "File name"}
-                disabled={!media}
-                onChange={(e) => setName(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && void start()}
-              />
-            </Why>
-            <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
-              {multi && !joined ? "-n" : ""}.{ext || "…"}
+      <QueueLine queue={queue} onOpen={onOpenQueue} />
+      <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="min-w-0 flex-1 basis-48 truncate text-xs text-fg-muted" title={summary}>
+          {failure ? (
+            <span className="text-danger" data-selectable>
+              {failure}
             </span>
-            <Tooltip label={<>{exportDir} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>O</Kbd></>}>
-              <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={openFolder}>
-                <FolderOpen />
-              </Button>
-            </Tooltip>
-            <Tooltip label={<>Export settings{fxCount > 0 ? ` · ${fxCount} ${fxCount === 1 ? "effect" : "effects"}` : ""} <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
-              <Button variant="ghost" size="icon" className={fxCount > 0 ? "w-auto gap-1 px-2" : undefined} aria-label="Export settings" onClick={() => setDialog(true)}>
-                <SlidersHorizontal />
-                {fxCount > 0 && <span className="rounded-sm bg-accent-subtle px-1 text-2xs leading-4 font-semibold text-accent tabular">FX {fxCount}</span>}
-              </Button>
-            </Tooltip>
-            <Tooltip label={blockedWhy ?? <>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
-              <span tabIndex={blockedWhy ? 0 : undefined} className="ml-2 inline-flex rounded-md">
-                <Button variant={reelCount > 0 ? "secondary" : "primary"} disabled={blocked} onClick={() => void start()}>
-                  {reelCount > 0 ? "Export clip" : "Export"}
-                </Button>
-              </span>
-            </Tooltip>
-          </div>
+          ) : preview?.error ? (
+            <span className="text-warning">{preview.error}</span>
+          ) : (
+            <span className="text-fg tabular">{summary}</span>
+          )}
         </div>
-      )}
+        {!failure && !preview?.error && s?.copyFits && !copy && !changesPicture && (
+          <Tooltip label={<>{multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>E</Kbd></>}>
+            <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
+              No re-encode
+            </Button>
+          </Tooltip>
+        )}
+        <div className="ml-auto flex shrink-0 items-center">
+          <Why reason={media ? null : NO_VIDEO}>
+            <Input
+              ref={nameInput}
+              className="w-36 rounded-r-none @3xl:w-48"
+              aria-label="File name"
+              title="File name (F2)"
+              value={name}
+              placeholder={media?.defaultName ?? "File name"}
+              disabled={!media}
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void start()}
+            />
+          </Why>
+          <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
+            {multi && !joined ? "-n" : ""}.{ext || "…"}
+          </span>
+          <Tooltip label={<>{exportDir} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>O</Kbd></>}>
+            <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={openFolder}>
+              <FolderOpen />
+            </Button>
+          </Tooltip>
+          <Tooltip label={<>Export settings{fxCount > 0 ? ` · ${fxCount} ${fxCount === 1 ? "effect" : "effects"}` : ""} <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
+            <Button variant="ghost" size="icon" className={fxCount > 0 ? "w-auto gap-1 px-2" : undefined} aria-label="Export settings" onClick={() => setDialog(true)}>
+              <SlidersHorizontal />
+              {fxCount > 0 && <span className="rounded-sm bg-accent-subtle px-1 text-2xs leading-4 font-semibold text-accent tabular">FX {fxCount}</span>}
+            </Button>
+          </Tooltip>
+          <Tooltip label={blockedWhy ?? <>{reelCount > 0 ? "Export the open video" : "Export"} <Kbd>Ctrl</Kbd> <Kbd>E</Kbd></>}>
+            <span tabIndex={blockedWhy ? 0 : undefined} className="ml-2 inline-flex rounded-md">
+              <Button variant={reelCount > 0 ? "secondary" : "primary"} disabled={blocked} onClick={() => void start()}>
+                {reelCount > 0 ? "Export clip" : "Export"}
+              </Button>
+            </span>
+          </Tooltip>
+        </div>
+      </div>
       <ExportDialog
         open={dialog}
         onOpenChange={setDialog}
@@ -772,54 +720,29 @@ export function ExportBar({
   );
 }
 
-function ProgressRow({ job, onCancel }: { job: Job; onCancel: () => void }) {
-  const p = job.progress;
+/** The running job's progress, how many wait behind it, and the way to the queue; nothing while the queue has no unfinished job. */
+function QueueLine({ queue, onOpen }: { queue: QueueState; onOpen: () => void }) {
+  const job = runningJob(queue.jobs);
+  const queued = waiting(queue.jobs);
+  if (!job && queued === 0) return null;
   return (
     <div className="flex h-7 items-center gap-3">
-      <span className="w-36 shrink-0 truncate text-xs text-fg">{p?.stage ?? "Starting"}</span>
-      {p && p.items > 1 && <span className="shrink-0 text-xs text-fg tabular">{`${p.item} / ${p.items}`}</span>}
-      <Progress value={p ? p.percent : null} className="flex-1" />
-      <span className="w-10 shrink-0 text-right text-xs text-fg tabular">{p ? `${Math.floor(p.percent * 100)}%` : ""}</span>
-      <span className="hidden w-12 shrink-0 text-right text-xs text-fg-muted tabular @xl:inline">{p?.speed ? `${p.speed.toFixed(1)}×` : ""}</span>
-      <span className="hidden w-16 shrink-0 text-right text-xs text-fg-muted tabular @xl:inline">{p?.eta != null ? formatEta(p.eta) : ""}</span>
-      <Tooltip label={<>Cancel <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>X</Kbd></>}>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
-          Cancel
-        </Button>
-      </Tooltip>
+      {job ? <JobProgress progress={queue.progress} /> : <span className="flex-1 text-xs text-fg-muted">Paused</span>}
+      {queued > 0 && (
+        <Tooltip label={<>Queue <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>Q</Kbd></>}>
+          <Button variant="ghost" size="sm" className="tabular" onClick={onOpen}>
+            {queuedLabel(queued)}
+          </Button>
+        </Tooltip>
+      )}
+      {job && (
+        <Tooltip label={<>Cancel <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>X</Kbd></>}>
+          <Button variant="ghost" size="sm" onClick={() => void api.queueCancel(job.id)}>
+            Cancel
+          </Button>
+        </Tooltip>
+      )}
     </div>
-  );
-}
-
-const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
-
-function run(f: () => Promise<void>, ok?: string) {
-  return () => {
-    f()
-      .then(() => ok && toast.success(ok))
-      .catch((e) => toast.error(errorText(e)));
-  };
-}
-
-function FileActions({ output }: { output: string }) {
-  return (
-    <>
-      <Tooltip label="Copy file">
-        <Button size="icon-sm" variant="ghost" aria-label="Copy file" onClick={run(() => api.copyFile(output), "Copied to clipboard")}>
-          <Clipboard />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Show in folder">
-        <Button size="icon-sm" variant="ghost" aria-label="Show in folder" onClick={run(() => api.reveal(output))}>
-          <FolderOpen />
-        </Button>
-      </Tooltip>
-      <Tooltip label="Open">
-        <Button size="icon-sm" variant="ghost" aria-label="Open" onClick={run(() => api.openPath(output))}>
-          <ExternalLink />
-        </Button>
-      </Tooltip>
-    </>
   );
 }
 

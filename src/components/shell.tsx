@@ -1,8 +1,5 @@
-import { Monitor, Moon, Sun } from "lucide-react";
 import type * as React from "react";
-import { useTheme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { Segmented } from "./ui/tabs";
 
 /**
  * App layout: fixed sidebar on the left (app background), content panel on the right.
@@ -76,26 +73,6 @@ export function SidebarItem({
 
 export function SidebarSpacer() {
   return <div className="flex-1" />;
-}
-
-export function SidebarFooter({ children, className }: { children: React.ReactNode; className?: string }) {
-  return <div className={cn("flex flex-col gap-2 border-t border-line p-2", className)}>{children}</div>;
-}
-
-export function ThemeSwitch({ className }: { className?: string }) {
-  const { pref, setPref } = useTheme();
-  return (
-    <Segmented
-      className={cn("w-full", className)}
-      value={pref}
-      onValueChange={setPref}
-      options={[
-        { value: "system", label: <Monitor aria-label="System theme" /> },
-        { value: "dark", label: <Moon aria-label="Dark theme" /> },
-        { value: "light", label: <Sun aria-label="Light theme" /> },
-      ]}
-    />
-  );
 }
 
 /** 44px top bar of the content panel. */

@@ -1,7 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, Settings as SettingsIcon, X } from "lucide-react";
+import { Folder, FolderOpen, FolderOutput, Keyboard, ListOrdered, Monitor, Moon, PanelLeftOpen, Pin, Plus, Settings as SettingsIcon, Sun, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
@@ -12,8 +12,10 @@ import { describeFrame, type Frame } from "@/lib/frame";
 import * as H from "@/lib/history";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
+import { QueuePage } from "@/components/queue-page";
+import { QuitDialog } from "@/components/quit-dialog";
 import { SettingsPage } from "@/components/settings-page";
-import { AppShell, PageHeader, Sidebar, SidebarFooter, SidebarHeader, SidebarItem, SidebarSection, SidebarSpacer, ThemeSwitch } from "@/components/shell";
+import { AppShell, PageHeader, Sidebar, SidebarHeader, SidebarItem, SidebarSection, SidebarSpacer } from "@/components/shell";
 import { ShortcutsDialog } from "@/components/shortcuts";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/misc";
@@ -26,7 +28,9 @@ import { isInside } from "@/lib/clip-tree";
 import * as R from "@/lib/reel";
 import * as sel from "@/lib/selection";
 import { activeOf, describeEdit, fit, full, type Segments } from "@/lib/segments";
-import { cycleTheme } from "@/lib/theme";
+import { badge } from "@/lib/queue";
+import { cycleTheme, THEME_NAMES, useTheme } from "@/lib/theme";
+import { useQueue } from "@/lib/use-queue";
 import logo from "../icon.svg";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -36,7 +40,7 @@ const LIST_KEY = "snip.list";
 const FRAME_KEY = "snip.frame";
 const NARROW = 1000;
 
-type View = "player" | "settings";
+type View = "player" | "settings" | "queue";
 
 function useWindowWidth() {
   const [w, setW] = useState(window.innerWidth);
@@ -491,7 +495,7 @@ export default function App() {
         void pickFile();
         return;
       }
-      if (mod && (e.key === "e" || e.key === "E")) {
+      if (mod && !e.shiftKey && (e.key === "e" || e.key === "E")) {
         e.preventDefault();
         exporter.current?.start();
         return;
@@ -529,7 +533,7 @@ export default function App() {
         list.current?.refresh();
         return;
       }
-      if (e.key === "Escape" && view === "settings" && !isTyping(e.target)) {
+      if (e.key === "Escape" && view !== "player" && !isTyping(e.target)) {
         setView("player");
         return;
       }
@@ -653,6 +657,8 @@ export default function App() {
     },
     [dir, loadList],
   );
+  const queue = useQueue(onExported);
+  const theme = useTheme();
 
   const toggleList = (v: boolean) => {
     setListOpen(v);
@@ -677,7 +683,7 @@ export default function App() {
         else exporter.current?.openSettings();
         return true;
       }
-      if (view !== "player" && !(shift && (k === "n" || k === "t"))) return false;
+      if (view !== "player" && !(shift && (k === "n" || k === "t" || k === "q"))) return false;
       if (!shift) {
         switch (k) {
           case "b":
@@ -727,6 +733,9 @@ export default function App() {
           return true;
         case "t":
           cycleTheme();
+          return true;
+        case "q":
+          setView((v) => (v === "queue" ? "player" : "queue"));
           return true;
         case "p":
           // Pin the opened file's folder, or unpin the current pinned one.
@@ -785,14 +794,14 @@ export default function App() {
             </SidebarItem>
           </SidebarSection>
           <SidebarSpacer />
-          <SidebarSection>
+          <SidebarSection className="pb-2">
+            <SidebarItem icon={<ListOrdered />} active={view === "queue"} onClick={() => setView("queue")} trailing={badge(queue.jobs, queue.progress)}>
+              Queue
+            </SidebarItem>
             <SidebarItem icon={<SettingsIcon />} active={view === "settings"} onClick={() => setView("settings")}>
               Settings
             </SidebarItem>
           </SidebarSection>
-          <SidebarFooter>
-            <ThemeSwitch />
-          </SidebarFooter>
         </Sidebar>
       }
     >
@@ -810,6 +819,8 @@ export default function App() {
         />
       ) : view === "settings" && info ? (
         <SettingsPage info={info} tools={tools} onSave={saveSettings} onRecheck={recheck} onShortcuts={() => setShortcuts(true)} />
+      ) : view === "queue" ? (
+        <QueuePage queue={queue} />
       ) : (
         <div className="relative flex min-h-0 flex-1">
           <ClipList
@@ -861,6 +872,11 @@ export default function App() {
                       <Keyboard />
                     </Button>
                   </Tooltip>
+                  <Tooltip label={<>Theme: {THEME_NAMES[theme.pref]} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>T</Kbd></>}>
+                    <Button variant="ghost" size="icon" aria-label={`Theme: ${THEME_NAMES[theme.pref]}`} onClick={cycleTheme}>
+                      {theme.pref === "system" ? <Monitor /> : theme.pref === "dark" ? <Moon /> : <Sun />}
+                    </Button>
+                  </Tooltip>
                   <Tooltip label={<>Open a file <Kbd>Ctrl</Kbd> <Kbd>O</Kbd></>}>
                     <Button onClick={() => void pickFile()}>
                       <FolderOpen />
@@ -907,7 +923,8 @@ export default function App() {
               outputDir={info?.settings.outputDir ?? null}
               onExportDir={(dir) => info && saveSettings({ ...info.settings, outputDir: dir }).catch((e) => toast.error(errorText(e)))}
               ready={!!media}
-              onExported={onExported}
+              queue={queue}
+              onOpenQueue={() => setView("queue")}
               reel={reel}
               missing={missing}
               reelSegments={reelSegments}
@@ -926,6 +943,7 @@ export default function App() {
         </div>
       )}
       <ShortcutsDialog open={shortcuts} onOpenChange={setShortcuts} />
+      <QuitDialog jobs={queue.jobs} />
     </AppShell>
   );
 }

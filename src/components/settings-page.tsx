@@ -19,8 +19,8 @@ const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "In
 
 const THEMES: { value: ThemePref; label: string }[] = [
   { value: "system", label: "System" },
-  { value: "dark", label: "Dark" },
   { value: "light", label: "Light" },
+  { value: "dark", label: "Dark" },
 ];
 
 const swatch = "size-5 shrink-0 rounded-full border border-line-strong";

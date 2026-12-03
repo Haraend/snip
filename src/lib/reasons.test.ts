@@ -43,10 +43,9 @@ test("separate that comes out mixed is explained", () => {
 });
 
 test("the export button", () => {
-  const ok = { media: true, ready: true, running: false, planning: false, error: null };
+  const ok = { media: true, ready: true, planning: false, error: null };
   assert.equal(exportWhy(ok), null);
   assert.equal(exportWhy({ ...ok, media: false }), "No video open");
-  assert.equal(exportWhy({ ...ok, running: true }), "An export is running");
   assert.equal(exportWhy({ ...ok, error: "Too short" }), "Too short");
   assert.equal(exportWhy({ ...ok, planning: true }), "Still working out the plan");
 });
