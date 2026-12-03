@@ -11,7 +11,7 @@ export function Switch({ className, ...props }: React.ComponentProps<typeof S.Ro
       )}
       {...props}
     >
-      <S.Thumb className="block size-3 rounded-full bg-white transition-transform data-[state=checked]:translate-x-3" />
+      <S.Thumb className="block size-3 rounded-full bg-white transition-transform data-[state=checked]:translate-x-3 data-[state=checked]:bg-accent-fg" />
     </S.Root>
   );
 }

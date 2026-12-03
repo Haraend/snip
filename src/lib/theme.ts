@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { normalizePref, resolveAccent } from "./accent";
 
 export type ThemePref = "system" | "dark" | "light";
 const KEY = "theme";
@@ -13,8 +14,38 @@ export function getThemePref(): ThemePref {
   return v === "dark" || v === "light" ? v : "system";
 }
 
+const ACCENT_KEY = "accent";
+const ACCENT_CHANGED = "accent-pref";
+
+/** A preset id or a custom "#rrggbb". */
+export function getAccentPref(): string {
+  return normalizePref(localStorage.getItem(ACCENT_KEY));
+}
+
 export function applyTheme(pref: ThemePref = getThemePref()) {
-  document.documentElement.dataset.theme = resolve(pref);
+  const mode = resolve(pref);
+  document.documentElement.dataset.theme = mode;
+  const a = resolveAccent(getAccentPref(), mode);
+  const st = document.documentElement.style;
+  st.setProperty("--accent", a.accent);
+  st.setProperty("--accent-hover", a.hover);
+  st.setProperty("--accent-fg", a.fg);
+}
+
+export function setAccentPref(v: string) {
+  localStorage.setItem(ACCENT_KEY, normalizePref(v));
+  applyTheme();
+  window.dispatchEvent(new Event(ACCENT_CHANGED));
+}
+
+export function useAccent() {
+  const [pref, setPref] = useState(getAccentPref);
+  useEffect(() => {
+    const sync = () => setPref(getAccentPref());
+    window.addEventListener(ACCENT_CHANGED, sync);
+    return () => window.removeEventListener(ACCENT_CHANGED, sync);
+  }, []);
+  return pref;
 }
 
 const CHANGED = "theme-pref";
@@ -40,6 +71,7 @@ export function useTheme() {
     if (pref === "system") localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, pref);
     applyTheme(pref);
+    window.dispatchEvent(new Event(CHANGED));
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     const onChange = () => applyTheme(pref);
     mq.addEventListener("change", onChange);

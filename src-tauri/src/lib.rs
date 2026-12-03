@@ -10,6 +10,7 @@ mod probe;
 mod proc;
 mod settings;
 mod tools;
+mod update;
 #[cfg(test)]
 mod e2e;
 
@@ -272,6 +273,15 @@ async fn install_ffmpeg(app: AppHandle, state: State<'_, AppState>) -> Res<()> {
     .map_err(|e| e.to_string())?;
     *lock(&state.install_cancel) = None;
     r.map(|_| ()).map_err(AppError::from)
+}
+
+/// Runs only when the user clicks "Check for updates".
+#[tauri::command]
+async fn check_update() -> Res<update::UpdateStatus> {
+    tokio::task::spawn_blocking(|| update::check(env!("CARGO_PKG_VERSION")))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(AppError::from)
 }
 
 #[tauri::command]
@@ -1015,6 +1025,7 @@ pub fn run() {
             tools_status,
             install_ffmpeg,
             cancel_install,
+            check_update,
             list_folder,
             search_folder,
             save_list_state,
