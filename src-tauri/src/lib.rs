@@ -140,7 +140,12 @@ fn allow_dirs(app: &AppHandle, info: &AppInfo) {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Res<AppInfo> {
-    let s = settings.normalized();
+    let mut s = settings.normalized();
+    {
+        let cur = lock(&state.settings);
+        s.clip_sort = cur.clip_sort;
+        s.expanded = cur.expanded.clone();
+    }
     s.save(&state.config_file)?;
     *lock(&state.settings) = s;
     Ok(app_info(app, state))
@@ -273,8 +278,25 @@ struct ClipEntry {
     name: String,
     size: u64,
     modified: u64,
+    created: u64,
+    /// Folder relative to the searched location (search results only).
+    folder: Option<String>,
     meta: Option<ClipMeta>,
     thumb: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct FolderEntry {
+    path: String,
+    name: String,
+    clips: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Listing {
+    folders: Vec<FolderEntry>,
+    clips: Vec<ClipEntry>,
 }
 
 fn entry_for(cache: &Cache, s: &FileStamp) -> ClipEntry {
@@ -286,6 +308,8 @@ fn entry_for(cache: &Cache, s: &FileStamp) -> ClipEntry {
         name: s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         size: s.size,
         modified: s.modified,
+        created: s.created,
+        folder: None,
         meta,
         thumb,
     }
@@ -324,37 +348,89 @@ async fn grab_frame(ffmpeg: &Path, input: &Path, t: f64, (w, h): (u32, u32), out
     false
 }
 
-/// Video files in `dir`, newest first, with whatever is cached. Missing metadata and thumbnails
-/// are produced in the background (bounded concurrency) and arrive as `clip-meta` events.
+/// Known durations from the cache, for the length sort.
+fn cached_length(cache: &Cache) -> impl Fn(&FileStamp) -> Option<f64> + '_ {
+    move |s| cache.read_meta(&library::cache_key(s)).filter(|m| m.error.is_none()).map(|m| m.duration)
+}
+
+/// Probe and thumbnail the clips that have no cached metadata yet (bounded concurrency); each
+/// result arrives as a `clip-meta` event. Work queued for an older `generation` is dropped.
+fn queue_meta(app: &AppHandle, state: &AppState, stamps: Vec<FileStamp>, generation: u64) {
+    let Ok(t) = ffmpeg_tools(state) else { return };
+    for s in stamps {
+        let (app, t, cache, sem, gen) = (app.clone(), t.clone(), state.cache.clone(), state.thumbs.clone(), state.list_gen.clone());
+        tauri::async_runtime::spawn(async move {
+            let Ok(_permit) = sem.acquire().await else { return };
+            if gen.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            ensure_meta(&t.ffmpeg, &t.ffprobe, &cache, &s).await;
+            let _ = app.emit("clip-meta", entry_for(&cache, &s));
+        });
+    }
+}
+
+/// Subfolders and video files directly in `dir`, sorted. Missing metadata and thumbnails are
+/// produced in the background and arrive as `clip-meta` events. `fresh` starts a new location
+/// (dropping background work for the previous one); expanding a folder passes `false`.
 #[tauri::command]
-async fn list_folder(app: AppHandle, state: State<'_, AppState>, dir: String) -> Res<Vec<ClipEntry>> {
+async fn list_folder(app: AppHandle, state: State<'_, AppState>, dir: String, sort: library::Sort, fresh: bool) -> Res<Listing> {
     let dir = PathBuf::from(&dir);
     let _ = app.asset_protocol_scope().allow_directory(&dir, false);
     let cache = state.cache.clone();
-    let stamps = tokio::task::spawn_blocking(move || library::list_videos(&dir))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| AppError::Message(format!("Cannot read folder: {e}")))?;
-    let c2 = cache.clone();
-    let (entries, stamps) = tokio::task::spawn_blocking(move || (stamps.iter().map(|s| entry_for(&c2, s)).collect::<Vec<_>>(), stamps))
-        .await
-        .map_err(|e| e.to_string())?;
-    let generation = state.list_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(t) = ffmpeg_tools(&state) {
-        let missing: Vec<FileStamp> = stamps.into_iter().zip(&entries).filter(|(_, e)| e.meta.is_none()).map(|(s, _)| s).collect();
-        for s in missing {
-            let (app, t, cache, sem, gen) = (app.clone(), t.clone(), cache.clone(), state.thumbs.clone(), state.list_gen.clone());
-            tauri::async_runtime::spawn(async move {
-                let Ok(_permit) = sem.acquire().await else { return };
-                if gen.load(Ordering::SeqCst) != generation {
-                    return;
-                }
-                ensure_meta(&t.ffmpeg, &t.ffprobe, &cache, &s).await;
-                let _ = app.emit("clip-meta", entry_for(&cache, &s));
-            });
-        }
+    let (listing, entries) = tokio::task::spawn_blocking(move || {
+        let listing = library::list_dir(&dir, sort, &cached_length(&cache))?;
+        let entries: Vec<ClipEntry> = listing.clips.iter().map(|s| entry_for(&cache, s)).collect();
+        Ok::<_, std::io::Error>((listing, entries))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| AppError::Message(format!("Cannot read folder: {e}")))?;
+    let generation = if fresh { state.list_gen.fetch_add(1, Ordering::SeqCst) + 1 } else { state.list_gen.load(Ordering::SeqCst) };
+    let missing = listing.clips.into_iter().zip(&entries).filter(|(_, e)| e.meta.is_none()).map(|(s, _)| s).collect();
+    queue_meta(&app, &state, missing, generation);
+    let folders = listing
+        .folders
+        .into_iter()
+        .map(|f| FolderEntry { name: f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), path: path_string(&f.path), clips: f.clips })
+        .collect();
+    Ok(Listing { folders, clips: entries })
+}
+
+/// Clips anywhere under `dir` whose name contains `query`, sorted, capped.
+#[tauri::command]
+async fn search_folder(app: AppHandle, state: State<'_, AppState>, dir: String, query: String, sort: library::Sort) -> Res<Vec<ClipEntry>> {
+    let cache = state.cache.clone();
+    let hits = tokio::task::spawn_blocking(move || {
+        let hits = library::search(Path::new(&dir), &query, sort, &cached_length(&cache), library::SEARCH_LIMITS);
+        hits.into_iter()
+            .map(|(s, rel)| {
+                let mut e = entry_for(&cache, &s);
+                e.folder = Some(path_string(&rel));
+                (s, e)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let generation = state.list_gen.load(Ordering::SeqCst);
+    let missing = hits.iter().filter(|(_, e)| e.meta.is_none()).take(100).map(|(s, _)| s.clone()).collect();
+    queue_meta(&app, &state, missing, generation);
+    Ok(hits.into_iter().map(|(_, e)| e).collect())
+}
+
+/// Remember the clip order and which folders are expanded in `dir`.
+#[tauri::command]
+fn save_list_state(state: State<'_, AppState>, dir: String, expanded: Vec<String>, sort: library::Sort) -> Res<()> {
+    let mut s = lock(&state.settings);
+    s.clip_sort = sort;
+    if expanded.is_empty() {
+        s.expanded.remove(&dir);
+    } else {
+        s.expanded.insert(dir, expanded);
     }
-    Ok(entries)
+    s.save(&state.config_file)?;
+    Ok(())
 }
 
 /// One clip's entry with metadata and thumbnail made now (export result card).
@@ -745,6 +821,8 @@ pub fn run() {
             install_ffmpeg,
             cancel_install,
             list_folder,
+            search_folder,
+            save_list_state,
             clip_entry,
             open_media,
             make_proxy,
