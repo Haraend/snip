@@ -316,10 +316,14 @@ pub fn fnv(bytes: impl IntoIterator<Item = u8>) -> u64 {
     h
 }
 
+/// Bump to make every cached probe, thumbnail and filmstrip frame regenerate.
+/// 2: list thumbnails are taken at ~10% instead of the first keyframe.
+pub const CACHE_VERSION: u32 = 2;
+
 /// Cache key for a file version.
 pub fn cache_key(s: &FileStamp) -> String {
     let path = s.path.as_os_str().as_encoded_bytes().iter().copied();
-    let rest = format!("|{}|{}", s.size, s.modified).into_bytes();
+    let rest = format!("|{}|{}|v{CACHE_VERSION}", s.size, s.modified).into_bytes();
     format!("{:016x}", fnv(path.chain(rest)))
 }
 
@@ -648,5 +652,8 @@ mod tests {
         assert_eq!(thumb_time(0.0), 0.0);
         assert_eq!(thumb_time(4.0), 0.4);
         assert_eq!(thumb_time(600.0), 5.0);
+        assert_eq!(thumb_time(50.0), 5.0);
+        assert_eq!(thumb_time(10.0), 1.0);
+        assert_eq!(thumb_time(0.5), 0.05);
     }
 }

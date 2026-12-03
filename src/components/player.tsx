@@ -1,13 +1,14 @@
-import { Film, FolderOpen, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
+import { Camera, Film, FolderOpen, Pause, Play, Plus, Repeat, Volume2, VolumeX } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { EmptyState } from "@/components/shell";
 import { SegmentStrip } from "@/components/segment-strip";
 import { Timeline } from "@/components/timeline";
 import { Button } from "@/components/ui/button";
 import { Kbd, Spinner } from "@/components/ui/misc";
+import { toast } from "sonner";
 import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
-import { fileUrl, type OpenInfo, type Probe } from "@/lib/api";
+import { api, errorText, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
 import { activate, activeOf, add, remove, setIn, setOut, type Segments, step } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
@@ -28,6 +29,12 @@ export interface PlayerHandle {
   removeSegment(): void;
   prevSegment(): void;
   nextSegment(): void;
+  toStart(): void;
+  toEnd(): void;
+  /** Change the volume by `delta` (0..1 scale). */
+  volumeBy(delta: number): void;
+  /** Save the frame at the playhead as a PNG in the export folder. */
+  grabFrame(): void;
 }
 
 export type { PlayerStatus };
@@ -197,6 +204,16 @@ export function Player({
       removeSegment: () => onSegments(remove(segRef.current)),
       prevSegment: () => goTo(step(segRef.current, -1)),
       nextSegment: () => goTo(step(segRef.current, 1)),
+      toStart: () => seek(0),
+      toEnd: () => seek(duration),
+      volumeBy: (d) => setVol((v) => ({ volume: Math.min(1, Math.max(0, Math.round(((v.muted ? 0 : v.volume) + d) * 100) / 100)), muted: false })),
+      grabFrame: () => {
+        if (!open || status.kind !== "ready") return;
+        api.saveFrame(open.path, now()).then(
+          (f) => toast.success("Frame saved", { description: `${f.name}${f.copied ? " · copied" : ""}` }),
+          (e) => toast.error("Could not save the frame", { description: errorText(e) }),
+        );
+      },
       jumpIn: () => seek(selRef.current.start),
       jumpOut: () => seek(selRef.current.end),
       toggleMute: () => setVol((v) => ({ ...v, muted: !v.muted })),
@@ -212,7 +229,7 @@ export function Player({
         }
       },
     }),
-    [togglePlay, seek, frame, duration, onSegments, goTo],
+    [togglePlay, seek, frame, duration, onSegments, goTo, open, status.kind],
   );
   useImperativeHandle(ref, () => actions, [actions]);
 
@@ -307,6 +324,11 @@ export function Player({
               {muted || volume === 0 ? <VolumeX /> : <Volume2 />}
             </Button>
           </Tooltip>
+          <Tooltip label={<>Save frame as PNG <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>S</Kbd></>}>
+            <Button variant="ghost" size="icon" aria-label="Save frame" disabled={!ready} onClick={() => actions.grabFrame()}>
+              <Camera />
+            </Button>
+          </Tooltip>
           <Slider
             className="hidden w-16 @2xl:flex"
             aria-label="Volume"
@@ -358,7 +380,7 @@ export function Player({
                 <Plus />
               </Button>
             </Tooltip>
-            <Tooltip label="Play selection on a loop">
+            <Tooltip label={<>Play selection on a loop <Kbd>P</Kbd></>}>
               <Button
                 variant="ghost"
                 size="icon"

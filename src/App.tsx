@@ -4,7 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Folder, FolderOpen, FolderOutput, Keyboard, PanelLeftOpen, Pin, Plus, Scissors, Settings as SettingsIcon, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { ClipList } from "@/components/clip-list";
+import { ClipList, type ClipListHandle } from "@/components/clip-list";
 import { ExportBar, type ExportHandle } from "@/components/export-bar";
 import { DEFAULT_PREFS } from "@/lib/export-prefs";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
@@ -20,6 +20,7 @@ import {
   type Probe, type Settings, type ToolsStatus, VIDEO_EXTS,
 } from "@/lib/api";
 import { isInside } from "@/lib/clip-tree";
+import * as sel from "@/lib/selection";
 import { fit, full, type Segments } from "@/lib/segments";
 import { formatMB, formatTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -65,7 +66,10 @@ export default function App() {
   const [prefs, setPrefsState] = useState<ExportPrefs>(DEFAULT_PREFS);
   const [dragging, setDragging] = useState(false);
   const [shortcuts, setShortcuts] = useState(false);
+  const [selection, setSelection] = useState<sel.Selection>(sel.NONE);
   const player = useRef<PlayerHandle>(null);
+  const list = useRef<ClipListHandle>(null);
+  const chordRef = useRef<(e: KeyboardEvent) => boolean>(() => false);
   const exporter = useRef<ExportHandle>(null);
   const mediaRef = useRef(opened);
   mediaRef.current = opened;
@@ -110,6 +114,10 @@ export default function App() {
     setDir(d);
     setListReload((n) => n + 1);
   }, []);
+
+  // A selection belongs to one location.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs when the location changes
+  useEffect(() => setSelection(sel.NONE), [dir]);
 
   // ---------- opening media ----------
 
@@ -279,7 +287,28 @@ export default function App() {
         exporter.current?.copyResult();
         return;
       }
+      if (mod && !e.altKey && chordRef.current(e)) {
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "F5" && !e.altKey && view === "player") {
+        e.preventDefault();
+        list.current?.refresh();
+        return;
+      }
+      if (e.key === "Escape" && view === "settings" && !isTyping(e.target)) {
+        setView("player");
+        return;
+      }
+      if (e.key === "F2" && !mod && !e.altKey && view === "player") {
+        e.preventDefault();
+        exporter.current?.focusName();
+        return;
+      }
       if (mod || e.altKey || isTyping(e.target) || view !== "player") return;
+      // A focused select, menu button or slider keeps the keys it uses itself.
+      const own = (e.target as HTMLElement | null)?.closest?.("[role=combobox],[aria-haspopup=menu],[role=slider]");
+      if (own && [" ", "Enter", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
       const p = player.current;
       if (!p) return;
       const k = e.key;
@@ -297,6 +326,12 @@ export default function App() {
         o: () => p.setOut(),
         O: () => p.jumpOut(),
         m: () => p.toggleMute(),
+        t: () => exporter.current?.openTracks(),
+        Home: () => p.toStart(),
+        End: () => p.toEnd(),
+        ArrowUp: () => p.volumeBy(0.05),
+        ArrowDown: () => p.volumeBy(-0.05),
+        Escape: () => (document.activeElement as HTMLElement | null)?.blur(),
         p: () => p.playSelection(),
         n: () => p.addSegment(),
         Delete: () => p.removeSegment(),
@@ -351,6 +386,76 @@ export default function App() {
       /* storage unavailable */
     }
   };
+
+  const exportSelected = () => {
+    if (sel.count(selection) > 0) exporter.current?.startFiles(sel.paths(selection));
+  };
+
+  // Ctrl/Cmd chords; returns whether the key was one of them.
+  chordRef.current = (e: KeyboardEvent): boolean => {
+      const typing = isTyping(e.target);
+      const shift = e.shiftKey;
+      const k = e.key.toLowerCase();
+      if (e.code === "Comma") {
+        if (shift) setView((v) => (v === "settings" ? "player" : "settings"));
+        else exporter.current?.openSettings();
+        return true;
+      }
+      if (view !== "player" && !(shift && k === "n")) return false;
+      if (!shift) {
+        switch (k) {
+          case "b":
+            toggleList(!listOpen);
+            return true;
+          case "f":
+            toggleList(true);
+            requestAnimationFrame(() => list.current?.focusFilter());
+            return true;
+          case "arrowdown":
+          case "arrowup":
+            if (typing) return false;
+            list.current?.step(k === "arrowdown" ? 1 : -1);
+            return true;
+        }
+        if (/^[0-9]$/.test(e.key)) {
+          const to = e.key === "0" ? exportDir : folders[Number(e.key) - 1];
+          if (to) go(to);
+          return true;
+        }
+        return false;
+      }
+      switch (k) {
+        case "s":
+          player.current?.grabFrame();
+          return true;
+        case "e":
+          exporter.current?.copyExport();
+          return true;
+        case "o":
+          exporter.current?.openFolder();
+          return true;
+        case "x":
+          exporter.current?.cancel();
+          return true;
+        case "b":
+          exportSelected();
+          return true;
+        case "l":
+          list.current?.openSort();
+          return true;
+        case "d":
+          list.current?.toggleDirection();
+          return true;
+        case "n":
+          void addFolder();
+          return true;
+        case "enter":
+          if (mediaRef.current) void api.reveal(mediaRef.current.path).catch((err) => toast.error(errorText(err)));
+          return true;
+      }
+      return false;
+  };
+
 
   const headerMeta = useMemo(() => {
     if (!probe) return null;
@@ -423,25 +528,30 @@ export default function App() {
         <SettingsPage info={info} tools={tools} onSave={saveSettings} onRecheck={recheck} onShortcuts={() => setShortcuts(true)} />
       ) : (
         <div className="relative flex min-h-0 flex-1">
-          {listVisible && (
-            <ClipList
-              className={cn(narrow && "absolute inset-y-0 left-0 z-30 shadow-pop")}
-              title={listTitle}
-              dir={dir}
-              reloadKey={listReload}
-              settings={info?.settings ?? null}
-              activePath={opened?.path ?? null}
-              canTrash={dir === exportDir}
-              onOpen={(e) => void openFile(e.path)}
-              onCollapse={() => toggleList(false)}
-            />
-          )}
+          <ClipList
+            ref={list}
+            hidden={!listVisible}
+            selection={selection}
+            exportSettings={prefs}
+            gpu={info?.settings.gpu ?? true}
+            onSelection={setSelection}
+            onExportFiles={(paths) => exporter.current?.startFiles(paths)}
+            className={cn(narrow && "absolute inset-y-0 left-0 z-30 shadow-pop")}
+            title={listTitle}
+            dir={dir}
+            reloadKey={listReload}
+            settings={info?.settings ?? null}
+            activePath={opened?.path ?? null}
+            canTrash={dir === exportDir}
+            onOpen={(e) => void openFile(e.path)}
+            onCollapse={() => toggleList(false)}
+          />
           <div className="flex min-w-0 flex-1 flex-col">
             <PageHeader
               title={
                 <span className="flex items-center gap-2">
                   {!listVisible && (
-                    <Tooltip label="Show list">
+                    <Tooltip label={<>Show list <Kbd>Ctrl</Kbd> <Kbd>B</Kbd></>}>
                       <Button variant="ghost" size="icon-sm" aria-label="Show list" className="-ml-2" onClick={() => toggleList(true)}>
                         <PanelLeftOpen />
                       </Button>
@@ -461,7 +571,7 @@ export default function App() {
               }
               actions={
                 <>
-                  <Tooltip label="Keyboard shortcuts">
+                  <Tooltip label={<>Keyboard shortcuts <Kbd>?</Kbd></>}>
                     <Button variant="ghost" size="icon" aria-label="Keyboard shortcuts" onClick={() => setShortcuts(true)}>
                       <Keyboard />
                     </Button>

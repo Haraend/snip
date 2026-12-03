@@ -1,6 +1,7 @@
 mod clip;
 mod export;
 mod fetch;
+mod grab;
 mod library;
 mod media;
 mod plan;
@@ -339,17 +340,19 @@ async fn ensure_meta(ffmpeg: &Path, ffprobe: &Path, cache: &Cache, s: &FileStamp
     if meta.error.is_none() && meta.width.is_some() {
         let thumb = cache.thumb_path(&key);
         let _ = std::fs::create_dir_all(cache.thumbs_dir());
-        let ok = grab_frame(ffmpeg, &s.path, library::thumb_time(meta.duration), (128, 72), &thumb).await
-            || grab_frame(ffmpeg, &s.path, 0.0, (128, 72), &thumb).await;
+        // Many clips start black, so the thumbnail is the frame at ~10%, decoded exactly.
+        let ok = grab_frame(ffmpeg, &s.path, library::thumb_time(meta.duration), (128, 72), &thumb, false).await
+            || grab_frame(ffmpeg, &s.path, 0.0, (128, 72), &thumb, true).await;
         meta.thumb = ok.then(|| format!("{key}.jpg"));
     }
     let _ = cache.write_meta(&key, &meta);
     meta
 }
 
-/// One JPEG at `t`: keyframe-only first (fast), then a full decode when that finds no frame.
-async fn grab_frame(ffmpeg: &Path, input: &Path, t: f64, (w, h): (u32, u32), out: &Path) -> bool {
-    for fast in [true, false] {
+/// One JPEG at `t`: keyframe-only first (fast) when `fast_first`, then a full decode, or the
+/// other way round when the exact frame matters more than the speed.
+async fn grab_frame(ffmpeg: &Path, input: &Path, t: f64, (w, h): (u32, u32), out: &Path, fast_first: bool) -> bool {
+    for fast in [fast_first, !fast_first] {
         let _ = std::fs::remove_file(out);
         let args = library::frame_args(input, t, w, h, out, fast);
         if proc::run_quiet(ffmpeg, &args, Duration::from_secs(30)).await.is_ok() && out.is_file() {
@@ -580,7 +583,7 @@ async fn filmstrip(app: AppHandle, state: State<'_, AppState>, path: String, dur
             if gen.load(Ordering::SeqCst) != generation {
                 return;
             }
-            if grab_frame(&ffmpeg, &p, t_at, (160, 90), &frame).await {
+            if grab_frame(&ffmpeg, &p, t_at, (160, 90), &frame, true).await {
                 let _ = app.emit("filmstrip", StripFrame { path, index: i, file: path_string(&frame) });
             }
         });
@@ -651,6 +654,20 @@ async fn plan_segments(state: State<'_, AppState>, path: String, ranges: Vec<Spa
         .collect())
 }
 
+/// What exporting each of `paths` whole would do: one preview per file (an unreadable file gets its error).
+#[tauri::command]
+async fn plan_files(state: State<'_, AppState>, paths: Vec<String>, options: ExportOptions) -> Res<Vec<PlanPreview>> {
+    let caps = lock(&state.caps).clone();
+    let mut out = Vec::with_capacity(paths.len());
+    for path in &paths {
+        out.push(match probe_for(&state, Path::new(path)).await {
+            Ok(probe) => preview_of(plan::build(&probe, &ExportOptions { start: 0.0, end: probe.duration, ..options.clone() }, &caps), Path::new(path)),
+            Err(e) => PlanPreview { summary: None, ext: None, command: None, error: Some(e.to_string()) },
+        });
+    }
+    Ok(out)
+}
+
 async fn probes_for(state: &AppState, pieces: &[plan::Piece]) -> Res<Vec<Probe>> {
     let mut v = Vec::with_capacity(pieces.len());
     for p in pieces {
@@ -684,12 +701,21 @@ struct ExportEvent {
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log: Option<String>,
+    /// Files of a batch that failed while the rest went on.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failures: Vec<FileFailure>,
     copied: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct FileFailure {
+    name: String,
+    message: String,
 }
 
 impl ExportEvent {
     fn new(id: &str, state: &'static str) -> Self {
-        ExportEvent { id: id.into(), state, progress: None, outcomes: vec![], error: None, log: None, copied: false }
+        ExportEvent { id: id.into(), state, progress: None, outcomes: vec![], error: None, log: None, failures: vec![], copied: false }
     }
 }
 
@@ -700,6 +726,8 @@ enum Job {
     One { path: PathBuf, probe: Probe },
     Join { pieces: Vec<plan::Piece>, probes: Vec<Probe> },
     Each { path: PathBuf, probe: Probe, ranges: Vec<Span> },
+    /// Several files, each whole, one output each. A file that cannot be probed fails on its own.
+    Files { files: Vec<(PathBuf, Result<Probe, String>)> },
 }
 
 async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptions, name: String) -> Res<String> {
@@ -717,6 +745,10 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
             }
             ext
         }
+        Job::Files { files } => files.iter().find_map(|(_, p)| {
+            let probe = p.as_ref().ok()?;
+            plan::build(probe, &ExportOptions { start: 0.0, end: probe.duration, ..options.clone() }, &caps).ok()
+        }).map_or("mp4", |p| p.ext),
     };
     let settings = lock(&state.settings).clone();
     let out_dir = settings.export_dir(state.videos_dir.as_deref(), &state.data_dir);
@@ -738,6 +770,7 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
                 emit(ExportEvent { progress: Some(p), ..ExportEvent::new(&job_id, "running") });
             }
         };
+        let mut failures = Vec::new();
         let (outcomes, stopped, count) = match &job {
             Job::One { path, probe } => match export::run(&t.ffmpeg, &caps, path, probe, &options, &out_dir, &stem, &work, rx, &mut on).await {
                 Ok(o) => (vec![o], None, 1),
@@ -752,16 +785,36 @@ async fn launch(app: AppHandle, state: &AppState, job: Job, options: ExportOptio
                 let r = export::run_batch(&t.ffmpeg, &caps, path, probe, &options, &list, &out_dir, &stem, &work, rx, &mut on).await;
                 (r.outcomes, r.stopped, list.len())
             }
+            Job::Files { files } => {
+                let items: Vec<export::BatchItem> = files
+                    .iter()
+                    .map(|(path, probe)| export::BatchItem {
+                        input: path,
+                        probe: probe.as_ref().map_err(|e| e.clone()),
+                        start: 0.0,
+                        end: probe.as_ref().map_or(0.0, |p| p.duration),
+                        stem: plan::sanitize_stem(&plan::default_stem(path), ext),
+                    })
+                    .collect();
+                let r = export::run_items(&t.ffmpeg, &caps, &items, &options, &out_dir, &work, true, rx, &mut on).await;
+                let name = |i: usize| files[i].0.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                failures = r.failed.into_iter().map(|(i, message)| FileFailure { name: name(i), message }).collect();
+                (r.outcomes, r.stopped, files.len())
+            }
         };
         if let Some(state) = app.try_state::<AppState>() {
             lock(&state.exports).remove(&job_id);
         }
         let _ = app.asset_protocol_scope().allow_directory(&out_dir, false);
         emit(match stopped {
+            None if outcomes.is_empty() && !failures.is_empty() => {
+                let error = failures.iter().map(|f| format!("{}: {}", f.name, f.message)).collect::<Vec<_>>().join("; ");
+                ExportEvent { error: Some(error), failures, ..ExportEvent::new(&job_id, "failed") }
+            }
             None => {
                 let paths: Vec<PathBuf> = outcomes.iter().map(|o| o.output.clone()).collect();
                 let copied = settings.copy_on_finish && copy_on_main(&app, paths).await.is_ok();
-                ExportEvent { outcomes, copied, ..ExportEvent::new(&job_id, "done") }
+                ExportEvent { outcomes, failures, copied, ..ExportEvent::new(&job_id, "done") }
             }
             Some((_, RunError::Cancelled)) => ExportEvent { outcomes, ..ExportEvent::new(&job_id, "cancelled") },
             Some((i, RunError::Failed { message, log })) => {
@@ -791,6 +844,60 @@ async fn start_join(app: AppHandle, state: State<'_, AppState>, pieces: Vec<plan
 async fn start_segments(app: AppHandle, state: State<'_, AppState>, path: String, ranges: Vec<Span>, options: ExportOptions, name: String) -> Res<String> {
     let probe = probe_for(&state, Path::new(&path)).await?;
     launch(app, &state, Job::Each { path: PathBuf::from(path), probe, ranges }, options, name).await
+}
+
+/// One output per file, each whole, named `<name>-clip`; the size goal applies to each.
+#[tauri::command]
+async fn start_files(app: AppHandle, state: State<'_, AppState>, paths: Vec<String>, options: ExportOptions) -> Res<String> {
+    if paths.is_empty() {
+        return Err("No files selected".into());
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let probe = probe_for(&state, Path::new(&path)).await.map_err(|e| e.to_string());
+        files.push((PathBuf::from(path), probe));
+    }
+    launch(app, &state, Job::Files { files }, options, String::new()).await
+}
+
+/// Save the frame at `time` seconds as a PNG in the export folder. Returns the file and whether
+/// it went on the clipboard.
+#[tauri::command]
+async fn save_frame(app: AppHandle, state: State<'_, AppState>, path: String, time: f64) -> Res<SavedFrame> {
+    let t = tools_ready(&state).await?;
+    let input = PathBuf::from(&path);
+    let settings = lock(&state.settings).clone();
+    let out_dir = settings.export_dir(state.videos_dir.as_deref(), &state.data_dir);
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
+    let work = state.cache.work_dir().join(format!("frame{id}"));
+    std::fs::create_dir_all(&work).map_err(|e| format!("Cannot create a work folder: {e}"))?;
+    let tmp = work.join("frame.png");
+    let mut ran = proc::run_quiet(&t.ffmpeg, &grab::grab_args(&input, time, &tmp), Duration::from_secs(60)).await;
+    if ran.is_ok() && !tmp.is_file() {
+        // At or past the last frame: take the end of the file instead.
+        ran = proc::run_quiet(&t.ffmpeg, &grab::grab_end_args(&input, &tmp), Duration::from_secs(60)).await;
+    }
+    let moved = ran.and_then(|()| {
+        if !tmp.is_file() {
+            return Err("ffmpeg found no frame at that time".to_string());
+        }
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
+        let output = plan::unique_path(&out_dir, &grab::grab_stem(&input, time), "png", |p| p.exists());
+        export::move_file(&tmp, &output).map_err(|e| format!("Cannot save {}: {e}", output.display()))?;
+        Ok(output)
+    });
+    let _ = std::fs::remove_dir_all(&work);
+    let output = moved?;
+    let _ = app.asset_protocol_scope().allow_directory(&out_dir, false);
+    let copied = settings.copy_on_finish && copy_on_main(&app, vec![output.clone()]).await.is_ok();
+    Ok(SavedFrame { name: output.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), path: path_string(&output), copied })
+}
+
+#[derive(Serialize)]
+struct SavedFrame {
+    name: String,
+    path: String,
+    copied: bool,
 }
 
 #[tauri::command]
@@ -913,9 +1020,12 @@ pub fn run() {
             plan_export,
             plan_segments,
             plan_join,
+            plan_files,
             start_export,
             start_join,
             start_segments,
+            start_files,
+            save_frame,
             cancel_export,
             copy_file,
             copy_files,

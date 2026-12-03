@@ -114,7 +114,7 @@ fn stage_for(plan: &Plan, pass: usize, retry: u32) -> String {
 }
 
 /// Move `from` to `to`, copying when they are on different drives.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+pub fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
@@ -163,12 +163,67 @@ pub async fn run_join(
 /// What a job of several files made, and what stopped it.
 pub struct BatchResult {
     pub outcomes: Vec<Outcome>,
-    /// 0-based index of the range that failed or was cancelled.
+    /// 0-based index of the item that failed or was cancelled (stops the job).
     pub stopped: Option<(usize, RunError)>,
+    /// Items that failed while the job went on: (0-based index, message).
+    pub failed: Vec<(usize, String)>,
 }
 
-/// One output per range of `input`, one after another (`<stem>-1`, `<stem>-2`, …). Each file
-/// meets the size goal on its own. Files already made stay when a later one fails or is cancelled.
+/// One output of a batch: a range of one file. A probe that failed is reported as that item's failure.
+pub struct BatchItem<'a> {
+    pub input: &'a Path,
+    pub probe: Result<&'a Probe, String>,
+    pub start: f64,
+    pub end: f64,
+    pub stem: String,
+}
+
+/// One output per item, one after another, as a single job. Each file meets the size goal on its
+/// own. Files already made stay when the job stops. With `keep_going` an item that fails is
+/// recorded in `failed` and the rest continue; otherwise the first failure stops the job.
+/// Cancelling always stops it.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_items(
+    ffmpeg: &Path,
+    caps: &Caps,
+    items: &[BatchItem<'_>],
+    opts: &ExportOptions,
+    out_dir: &Path,
+    work: &Path,
+    keep_going: bool,
+    cancel: watch::Receiver<bool>,
+    on: &mut (dyn FnMut(ExportProgress) + Send),
+) -> BatchResult {
+    let count = items.len();
+    let mut outcomes = Vec::new();
+    let mut failed = Vec::new();
+    let mut stopped = None;
+    for (i, item) in items.iter().enumerate() {
+        let r = match &item.probe {
+            Err(e) => Err(RunError::msg(e.clone())),
+            Ok(probe) => {
+                let o = ExportOptions { start: item.start, end: item.end, ..opts.clone() };
+                let mut tag = |mut p: ExportProgress| {
+                    (p.item, p.items) = (i + 1, count);
+                    on(p);
+                };
+                run(ffmpeg, caps, item.input, probe, &o, out_dir, &item.stem, &work.join(i.to_string()), cancel.clone(), &mut tag).await
+            }
+        };
+        match r {
+            Ok(out) => outcomes.push(out),
+            Err(RunError::Failed { message, .. }) if keep_going => failed.push((i, message)),
+            Err(e) => {
+                stopped = Some((i, e));
+                break;
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(work);
+    BatchResult { outcomes, stopped, failed }
+}
+
+/// One output per range of `input` (`<stem>-1`, `<stem>-2`, …); the first failure stops the job.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_batch(
     ffmpeg: &Path,
@@ -183,26 +238,8 @@ pub async fn run_batch(
     cancel: watch::Receiver<bool>,
     on: &mut (dyn FnMut(ExportProgress) + Send),
 ) -> BatchResult {
-    let items = ranges.len();
-    let mut outcomes = Vec::new();
-    let result = async {
-        for (i, (start, end)) in ranges.iter().enumerate() {
-            let o = ExportOptions { start: *start, end: *end, ..opts.clone() };
-            let mut tag = |mut p: ExportProgress| {
-                (p.item, p.items) = (i + 1, items);
-                on(p);
-            };
-            let r = run(ffmpeg, caps, input, probe, &o, out_dir, &numbered_stem(stem, i + 1), &work.join(i.to_string()), cancel.clone(), &mut tag).await;
-            match r {
-                Ok(out) => outcomes.push(out),
-                Err(e) => return Some((i, e)),
-            }
-        }
-        None
-    }
-    .await;
-    let _ = std::fs::remove_dir_all(work);
-    BatchResult { outcomes, stopped: result }
+    let items: Vec<BatchItem> = ranges.iter().enumerate().map(|(i, (start, end))| BatchItem { input, probe: Ok(probe), start: *start, end: *end, stem: numbered_stem(stem, i + 1) }).collect();
+    run_items(ffmpeg, caps, &items, opts, out_dir, work, false, cancel, on).await
 }
 
 /// Stream-copy join: cut each piece to a temp file, then concatenate. Progress is shared out

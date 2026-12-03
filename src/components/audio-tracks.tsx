@@ -15,17 +15,23 @@ export function AudioTracksMenu({
   onChange,
   disabled,
   className,
+  open,
+  onOpenChange,
+  title,
 }: {
   tracks: AudioTrack[];
   value: number[];
   onChange: (v: number[]) => void;
   disabled?: boolean;
   className?: string;
+  open?: boolean;
+  onOpenChange?: (v: boolean) => void;
+  title?: string;
 }) {
   const off = disabled || tracks.length === 0;
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger disabled={off} aria-label="Audio tracks" className={cn(triggerClass, className)}>
+    <DropdownMenu open={open} onOpenChange={onOpenChange}>
+      <DropdownMenuTrigger disabled={off} aria-label="Audio tracks" title={title} className={cn(triggerClass, className)}>
         <span className="truncate">{off ? "No audio" : trackSummary(tracks.length, value)}</span>
         <ChevronDown className="size-3.5 shrink-0 text-fg-faint" />
       </DropdownMenuTrigger>

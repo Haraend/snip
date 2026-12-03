@@ -3,50 +3,118 @@ import { Kbd } from "@/components/ui/misc";
 
 const mod = navigator.userAgent.includes("Mac") ? "⌘" : "Ctrl";
 
-export const SHORTCUTS: [string[][], string][] = [
-  [[["Space"], ["K"]], "Play / pause"],
-  [[["J"], ["L"]], "Back / forward 5 s"],
-  [[["←"], ["→"]], "Back / forward 1 s (Shift: 5 s)"],
-  [[[","], ["."]], "Previous / next frame"],
-  [[["I"], ["O"]], "Set in / out of the active segment at the playhead"],
-  [[["Shift", "I"], ["Shift", "O"]], "Jump to in / out"],
-  [[["P"]], "Play the active segment on a loop"],
-  [[["N"]], "Add a segment at the playhead"],
-  [[["Delete"], ["Backspace"]], "Delete the active segment"],
-  [[["["], ["]"]], "Previous / next segment"],
-  [[["M"]], "Mute"],
-  [[[mod, "O"]], "Open a file"],
-  [[[mod, "E"]], "Export"],
-  [[[mod, "J"]], "Separate files / one file"],
-  [[[mod, "Shift", "C"]], "Copy all exported files"],
-  [[["?"]], "This list"],
+type Entry = [string[][], string];
+
+export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
+  {
+    title: "Playback",
+    items: [
+      [[["Space"], ["K"]], "Play / pause"],
+      [[["J"], ["L"]], "Back / forward 5 s"],
+      [[["←"], ["→"]], "Back / forward 1 s (Shift: 5 s)"],
+      [[[","], ["."]], "Previous / next frame"],
+      [[["Home"], ["End"]], "Jump to start / end"],
+      [[["↑"], ["↓"]], "Volume up / down"],
+      [[["M"]], "Mute"],
+      [[[mod, "Shift", "S"]], "Save the frame as PNG"],
+    ],
+  },
+  {
+    title: "Trim",
+    items: [
+      [[["I"], ["O"]], "Set in / out"],
+      [[["Shift", "I"], ["Shift", "O"]], "Jump to in / out"],
+      [[["P"]], "Play the selection on a loop"],
+    ],
+  },
+  {
+    title: "Segments",
+    items: [
+      [[["N"]], "Add a segment at the playhead"],
+      [[["Delete"], ["Backspace"]], "Delete the active segment"],
+      [[["["], ["]"]], "Previous / next segment"],
+      [[[mod, "J"]], "Separate files / one file"],
+    ],
+  },
+  {
+    title: "Export",
+    items: [
+      [[[mod, "E"]], "Export"],
+      [[[mod, "Shift", "E"]], "Export without re-encoding"],
+      [[[mod, ","]], "Export settings"],
+      [[["T"]], "Audio tracks"],
+      [[["F2"]], "File name"],
+      [[[mod, "Shift", "O"]], "Open the export folder"],
+      [[[mod, "Shift", "C"]], "Copy all exported files"],
+      [[[mod, "Shift", "X"]], "Cancel the export"],
+    ],
+  },
+  {
+    title: "Clip list",
+    items: [
+      [[[mod, "B"]], "Show / hide the list"],
+      [[[mod, "F"]], "Filter (Esc: back to the player)"],
+      [[[mod, "↓"], [mod, "↑"]], "Open next / previous clip"],
+      [[["↑"], ["↓"]], "Move in the list (focused)"],
+      [[["←"], ["→"]], "Collapse / expand a folder"],
+      [[["Enter"]], "Open the clip"],
+      [[["X"]], "Select / deselect the clip"],
+      [[[mod, "A"]], "Select all visible clips"],
+      [[["Esc"]], "Clear the selection"],
+      [[[mod, "Shift", "B"]], "Export the selected clips"],
+      [[[mod, "C"]], "Copy the file(s)"],
+      [[[mod, "Shift", "Enter"]], "Show in folder"],
+      [[[mod, "Delete"]], "Move to trash (Exports)"],
+      [[[mod, "Shift", "L"]], "Sort by"],
+      [[[mod, "Shift", "D"]], "Ascending / descending"],
+      [[["F5"]], "Refresh"],
+    ],
+  },
+  {
+    title: "App",
+    items: [
+      [[[mod, "O"]], "Open a file"],
+      [[[mod, "Shift", "N"]], "Add a folder"],
+      [[[mod, "1…9"]], "Go to a pinned folder"],
+      [[[mod, "0"]], "Go to Exports"],
+      [[[mod, "Shift", ","]], "Settings"],
+      [[["?"]], "This list"],
+    ],
+  },
 ];
 
 export function ShortcutsDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v: boolean) => void }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent className="max-w-3xl">
         <DialogHeader>
           <DialogTitle>Keyboard shortcuts</DialogTitle>
         </DialogHeader>
-        <DialogBody className="pt-2">
-          <div className="flex flex-col divide-y divide-line">
-            {SHORTCUTS.map(([keys, label]) => (
-              <div key={label} className="flex h-8 items-center justify-between gap-4">
-                <span className="text-sm text-fg-muted">{label}</span>
-                <span className="flex items-center gap-2">
-                  {keys.map((combo, i) => (
-                    <span key={combo.join("+")} className="flex items-center gap-1">
-                      {i > 0 && <span className="text-2xs text-fg-faint">or</span>}
-                      {combo.map((k) => (
-                        <Kbd key={k}>{k}</Kbd>
+        <DialogBody className="pt-3 md:columns-2 md:gap-x-6">
+          {SHORTCUT_GROUPS.map((g) => (
+            <section key={g.title} className="mb-4 flex min-w-0 break-inside-avoid flex-col">
+              <h3 className="pb-1 text-xs font-semibold text-fg-muted">{g.title}</h3>
+              <div className="flex flex-col divide-y divide-line border-t border-line">
+                {g.items.map(([keys, label]) => (
+                  <div key={label} className="flex h-7 items-center justify-between gap-3">
+                    <span className="min-w-0 truncate text-xs text-fg-muted" title={label}>
+                      {label}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-2">
+                      {keys.map((combo, i) => (
+                        <span key={combo.join("+")} className="flex items-center gap-0.5">
+                          {i > 0 && <span className="pr-1 text-2xs text-fg-faint">or</span>}
+                          {combo.map((k) => (
+                            <Kbd key={k}>{k}</Kbd>
+                          ))}
+                        </span>
                       ))}
                     </span>
-                  ))}
-                </span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
+            </section>
+          ))}
         </DialogBody>
       </DialogContent>
     </Dialog>

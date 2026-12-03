@@ -12,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { Segmented } from "@/components/ui/tabs";
 import { Tooltip } from "@/components/ui/tooltip";
 import {
-  api, type ClipEntry, errorText, type ExportEvent, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
+  api, type ClipEntry, errorText, type ExportEvent, type FileFailure, type ExportOptions, type ExportPrefs, type ExportProgress, type Format, fileUrl, type Goal,
   type MediaInfo, type Outcome, type PlanPreview, type SizePreset, type ToolsStatus,
 } from "@/lib/api";
 import { allTracks, BUILTIN_PRESETS, FORMATS, isAudioFormat, NOT_IN_BUILD, settingsOf, summaryText } from "@/lib/export-prefs";
@@ -26,6 +26,15 @@ export interface ExportHandle {
   toggleJoin(): void;
   /** Every file of the last export on the clipboard. */
   copyResult(): void;
+  /** One output per file, each whole, with the current settings (one job). */
+  startFiles(paths: string[]): void;
+  /** Export as is, when the bar offers it. */
+  copyExport(): void;
+  openSettings(): void;
+  openFolder(): void;
+  cancel(): void;
+  focusName(): void;
+  openTracks(): void;
 }
 
 type Mode = "separate" | "join";
@@ -49,7 +58,7 @@ function goalValue(g: Goal, presets: SizePreset[]): string {
 }
 
 type Job = { id: string; progress: ExportProgress | null };
-type Result = { outcomes: Outcome[]; entry: ClipEntry | null; copied: boolean };
+type Result = { outcomes: Outcome[]; entry: ClipEntry | null; copied: boolean; failures: FileFailure[] };
 
 export function ExportBar({
   ref,
@@ -88,6 +97,8 @@ export function ExportBar({
   const [result, setResult] = useState<Result | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [dialog, setDialog] = useState(false);
+  const [tracksOpen, setTracksOpen] = useState(false);
+  const nameInput = useRef<HTMLInputElement>(null);
   const jobRef = useRef<string | null>(null);
 
   const [mode, setMode] = useState<Mode>(loadMode);
@@ -168,9 +179,10 @@ export function ExportBar({
       jobRef.current = null;
       setJob(null);
       const outcomes = e.outcomes ?? [];
+      const failures = e.failures ?? [];
       const first = outcomes[0];
+      if (first || failures.length > 0) setResult({ outcomes, entry: null, copied: e.copied, failures });
       if (first) {
-        setResult({ outcomes, entry: null, copied: e.copied });
         onExported(first);
         if (outcomes.length === 1) {
           api.clipEntry(first.output).then((entry) => setResult((r) => (r?.outcomes[0]?.output === first.output ? { ...r, entry } : r))).catch(() => {});
@@ -181,6 +193,9 @@ export function ExportBar({
         if (e.copied) toast.success(outcomes.length > 1 ? "Copied files to clipboard" : "Copied to clipboard", { description: what });
         else toast.success("Export finished", { description: what });
         for (const o of outcomes) if (o.note) toast.warning(o.note);
+        if (failures.length > 0) toast.error(`${failures.length} failed`, { description: failures.map((f) => `${f.name}: ${f.message}`).join("\n") });
+      } else if (e.state === "failed" && failures.length > 0) {
+        toast.error(`${failures.length} failed`, { description: failures.map((f) => `${f.name}: ${f.message}`).join("\n") });
       } else if (e.state === "failed") {
         setFailure(e.error ?? "Export failed");
         toast.error("Export failed", { description: e.error });
@@ -213,12 +228,46 @@ export function ExportBar({
     },
     [blocked, media, options, name, multi, joined, pieces],
   );
+  const startFiles = useCallback(
+    async (paths: string[]) => {
+      if (jobRef.current) {
+        toast.error("An export is already running");
+        return;
+      }
+      setFailure(null);
+      setResult(null);
+      try {
+        const id = await api.startFiles(paths, { ...settingsOf(prefs), gpu });
+        jobRef.current = id;
+        setJob({ id, progress: null });
+      } catch (e) {
+        setFailure(errorText(e));
+      }
+    },
+    [prefs, gpu],
+  );
+  const openFolder = useCallback(() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e))), [exportDir]);
   const resultRef = useRef(result);
   resultRef.current = result;
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
   useImperativeHandle(
     ref,
     () => ({
       start: () => void start(),
+      startFiles: (paths) => void startFiles(paths),
+      copyExport: () => {
+        const p = previewRef.current;
+        if (p?.summary?.copyFits && prefs.goal.kind !== "copy") void start({ kind: "copy" });
+      },
+      openSettings: () => setDialog(true),
+      openFolder,
+      cancel: () => jobRef.current && void api.cancelExport(jobRef.current),
+      focusName: () => {
+        nameInput.current?.focus();
+        nameInput.current?.select();
+      },
+      openTracks: () => setTracksOpen(true),
       toggleJoin: () => multi && chooseMode(joined ? "separate" : "join"),
       copyResult: () => {
         const r = resultRef.current;
@@ -229,7 +278,8 @@ export function ExportBar({
           .catch((e) => toast.error(errorText(e)));
       },
     }),
-    [start, multi, joined, chooseMode],
+    // biome-ignore lint/correctness/useExhaustiveDependencies: previewRef and prefs.goal are read at call time
+    [start, startFiles, openFolder, multi, joined, chooseMode, prefs.goal.kind],
   );
 
   const setGoal = (v: string) => {
@@ -377,8 +427,8 @@ export function ExportBar({
             {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
           </SelectContent>
         </Select>
-        <AudioTracksMenu className="w-32" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} />
-        <Tooltip label="Export settings">
+        <AudioTracksMenu className="w-32" tracks={tracks} value={ticked} onChange={setTicked} disabled={gif} open={tracksOpen} onOpenChange={setTracksOpen} title="Audio tracks (T)" />
+        <Tooltip label={<>Export settings <Kbd>Ctrl</Kbd> <Kbd>,</Kbd></>}>
           <Button variant="ghost" size="icon" aria-label="Export settings" onClick={() => setDialog(true)}>
             <SlidersHorizontal />
           </Button>
@@ -400,7 +450,7 @@ export function ExportBar({
             )}
           </div>
           {!failure && !preview?.error && s?.copyFits && !copy && (
-            <Tooltip label={multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`}>
+            <Tooltip label={<>{multi ? `Export the segments as is, ${formatMB(s.copyBytes ?? 0)} each at most. Each cut starts at the keyframe before its in point.` : `Export the selection as is, ${formatMB(s.copyBytes ?? 0)}. Starts at the keyframe before the in point.`} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>E</Kbd></>}>
               <Button variant="ghost" size="sm" className="shrink-0 text-accent hover:text-accent" onClick={() => void start({ kind: "copy" })}>
                 No re-encode
               </Button>
@@ -408,8 +458,10 @@ export function ExportBar({
           )}
           <div className="ml-auto flex shrink-0 items-center">
             <Input
+              ref={nameInput}
               className="w-36 rounded-r-none @2xl:w-48 @3xl:w-56"
               aria-label="File name"
+              title="File name (F2)"
               value={name}
               placeholder={media?.defaultName ?? "File name"}
               disabled={!media}
@@ -419,8 +471,8 @@ export function ExportBar({
             <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">
               {multi && !joined ? "-n" : ""}.{ext || "…"}
             </span>
-            <Tooltip label={exportDir}>
-              <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e)))}>
+            <Tooltip label={<>{exportDir} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>O</Kbd></>}>
+              <Button variant="ghost" size="icon" aria-label="Open export folder" onClick={openFolder}>
                 <FolderOpen />
               </Button>
             </Tooltip>
@@ -465,9 +517,11 @@ function ProgressRow({ job, onCancel }: { job: Job; onCancel: () => void }) {
       <span className="w-10 shrink-0 text-right text-xs text-fg tabular">{p ? `${Math.floor(p.percent * 100)}%` : ""}</span>
       <span className="hidden w-12 shrink-0 text-right text-xs text-fg-muted tabular @xl:inline">{p?.speed ? `${p.speed.toFixed(1)}×` : ""}</span>
       <span className="hidden w-16 shrink-0 text-right text-xs text-fg-muted tabular @xl:inline">{p?.eta != null ? formatEta(p.eta) : ""}</span>
-      <Button variant="ghost" size="sm" onClick={onCancel}>
-        Cancel
-      </Button>
+      <Tooltip label={<>Cancel <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>X</Kbd></>}>
+        <Button variant="ghost" size="sm" onClick={onCancel}>
+          Cancel
+        </Button>
+      </Tooltip>
     </div>
   );
 }
@@ -506,7 +560,7 @@ function FileActions({ output }: { output: string }) {
 
 function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => void }) {
   const { outcomes } = result;
-  if (outcomes.length > 1) return <ResultList result={result} onDismiss={onDismiss} />;
+  if (outcomes.length > 1 || result.failures.length > 0) return <ResultList result={result} onDismiss={onDismiss} />;
   const o = outcomes[0];
   const name = fileName(o.output);
   return (
@@ -556,20 +610,24 @@ function ResultRow({ result, onDismiss }: { result: Result; onDismiss: () => voi
 function ResultList({ result, onDismiss }: { result: Result; onDismiss: () => void }) {
   const { outcomes } = result;
   const total = outcomes.reduce((n, o) => n + o.size, 0);
+  const { failures } = result;
   return (
     <div className="flex min-w-0 flex-col rounded-md border border-line bg-raised">
       <div className="flex h-8 min-w-0 items-center gap-2 border-b border-line px-2">
         <CircleCheck className="size-3.5 shrink-0 text-success" />
         <span className="min-w-0 flex-1 truncate text-sm text-fg tabular">
-          {outcomes.length} files · {formatMB(total)}
+          {outcomes.length > 0 && `${outcomes.length} ${outcomes.length === 1 ? "file" : "files"} · ${formatMB(total)}`}
           {result.copied ? " · copied" : ""}
+          {failures.length > 0 && <span className="text-danger">{outcomes.length > 0 ? " · " : ""}{failures.length} failed</span>}
         </span>
-        <Tooltip label={<>Copy all <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>C</Kbd></>}>
-          <Button size="sm" variant="secondary" onClick={run(() => api.copyFiles(outcomes.map((o) => o.output)), "Copied files to clipboard")}>
-            <Clipboard />
-            Copy all
-          </Button>
-        </Tooltip>
+        {outcomes.length > 0 && (
+          <Tooltip label={<>Copy all <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>C</Kbd></>}>
+            <Button size="sm" variant="secondary" onClick={run(() => api.copyFiles(outcomes.map((o) => o.output)), "Copied files to clipboard")}>
+              <Clipboard />
+              Copy all
+            </Button>
+          </Tooltip>
+        )}
         <Tooltip label="Dismiss">
           <Button size="icon-sm" variant="ghost" aria-label="Dismiss" onClick={onDismiss}>
             <X />
@@ -586,6 +644,12 @@ function ResultList({ result, onDismiss }: { result: Result; onDismiss: () => vo
               {formatMB(o.size)} · {formatTime(o.length)}
             </span>
             <FileActions output={o.output} />
+          </div>
+        ))}
+        {failures.map((f) => (
+          <div key={f.name} className="flex h-8 shrink-0 min-w-0 items-center gap-2 px-2" title={`${f.name}: ${f.message}`}>
+            <span className="min-w-0 shrink-0 max-w-1/2 truncate text-xs text-fg">{f.name}</span>
+            <span className="min-w-0 flex-1 truncate text-2xs text-danger">{f.message}</span>
           </div>
         ))}
       </div>

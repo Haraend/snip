@@ -58,6 +58,7 @@ export function ClipRow({
   top,
   depth,
   active,
+  selected,
   cursor,
   useCreated,
   canTrash,
@@ -68,10 +69,11 @@ export function ClipRow({
   top: number;
   depth: number;
   active: boolean;
+  selected: boolean;
   cursor: boolean;
   useCreated: boolean;
   canTrash: boolean;
-  onOpen: (e: ClipEntry) => void;
+  onOpen: (e: ClipEntry, ev: React.MouseEvent) => void;
   onRemoved: (path: string) => void;
 }) {
   const meta = e.meta;
@@ -86,12 +88,18 @@ export function ClipRow({
     <div
       role="treeitem"
       aria-level={depth + 1}
-      aria-selected={active}
-      className={cn("group absolute inset-x-0 flex h-12 cursor-pointer items-center gap-2 pr-2 hover:bg-hover", cursor && "bg-hover", active && "bg-active hover:bg-active")}
+      aria-selected={selected || active}
+      className={cn(
+        "group absolute inset-x-0 flex h-12 cursor-pointer items-center gap-2 pr-2 hover:bg-hover",
+        cursor && "bg-hover",
+        active && "bg-active hover:bg-active",
+        selected && "bg-accent-subtle hover:bg-accent-subtle",
+      )}
       style={{ top, paddingLeft: pad(depth) }}
-      onClick={() => onOpen(e)}
+      onClick={(ev) => onOpen(e, ev)}
       title={e.path}
     >
+      {selected && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
       <div className="relative h-9 w-16 shrink-0 overflow-hidden rounded-sm bg-raised">
         {e.thumb ? (
           <img src={fileUrl(e.thumb)} alt="" loading="lazy" draggable={false} className="size-full object-cover" />

@@ -477,7 +477,7 @@ async fn thumbnails_and_hw_probe() {
     // Sparse keyframes (one at 0 s): the keyframe-only pass finds nothing at 2 s, the fallback does.
     let fast = library::frame_args(&f.two, 2.0, 128, 72, &thumb, true);
     let _ = proc::run_quiet(&t.ffmpeg, &fast, std::time::Duration::from_secs(30)).await;
-    assert!(crate::grab_frame(&t.ffmpeg, &f.two, 2.0, (128, 72), &thumb).await);
+    assert!(crate::grab_frame(&t.ffmpeg, &f.two, 2.0, (128, 72), &thumb, true).await);
     let p = probe::probe(&t.ffprobe, &thumb).await.unwrap();
     let v = p.video.unwrap();
     assert_eq!((v.width, v.height), (128, 72));
@@ -735,4 +735,107 @@ async fn cancelling_a_join_or_a_batch_cleans_up() {
     assert!(matches!(r.stopped, Some((1, RunError::Cancelled))));
     assert!(!work.exists());
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
+}
+
+// ---------- batch of files, frame grab, thumbnails ----------
+
+#[tokio::test]
+async fn batch_of_files_under_a_size_goal_reports_the_unreadable_one_and_goes_on() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let bad = f.dir.join("broken.mp4");
+    std::fs::write(&bad, b"not a video at all").unwrap();
+    let paths = [f.colors.clone(), bad.clone(), f.yellow.clone()];
+    let mut probes = Vec::new();
+    for p in &paths {
+        probes.push(probe::probe(&t.ffprobe, p).await);
+    }
+    assert!(probes[1].is_err());
+    let out_dir = f.dir.join("files");
+    let work = f.dir.join("work-files");
+    let o = opts(0.0, 0.0, Goal::Size { mb: 0.15 }, Format::Mp4H264);
+    let items: Vec<export::BatchItem> = paths
+        .iter()
+        .zip(&probes)
+        .map(|(p, r)| export::BatchItem {
+            input: p,
+            probe: r.as_ref().map_err(|e| e.clone()),
+            start: 0.0,
+            end: r.as_ref().map_or(0.0, |x| x.duration),
+            stem: plan::default_stem(p),
+        })
+        .collect();
+    let (_tx, rx) = watch::channel(false);
+    let mut events: Vec<ExportProgress> = Vec::new();
+    let r = export::run_items(&t.ffmpeg, &caps, &items, &o, &out_dir, &work, true, rx, &mut |p| events.push(p)).await;
+    assert!(r.stopped.is_none());
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(r.failed[0].0, 1);
+    assert_eq!(r.outcomes.len(), 2);
+    let names: Vec<String> = r.outcomes.iter().map(|o| o.output.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["colors-clip.mp4", "yellow-clip.mp4"]);
+    for out in &r.outcomes {
+        assert!(out.size <= 150_000, "{} is {} bytes", out.output.display(), out.size);
+    }
+    let whole = probe::probe(&t.ffprobe, &r.outcomes[0].output).await.unwrap();
+    assert!((whole.duration - 12.0).abs() < 0.3, "{}", whole.duration);
+    assert!(events.iter().all(|e| e.items == 3) && events.iter().any(|e| e.item == 3));
+    assert!(!work.exists());
+}
+
+#[tokio::test]
+async fn cancelling_a_batch_of_files_keeps_the_finished_ones_only() {
+    let Some((t, caps, f)) = join_setup().await else { return };
+    let paths = [f.yellow.clone(), f.colors.clone(), f.yellow.clone()];
+    let mut probes = Vec::new();
+    for p in &paths {
+        probes.push(probe::probe(&t.ffprobe, p).await.unwrap());
+    }
+    let items: Vec<export::BatchItem> = paths
+        .iter()
+        .zip(&probes)
+        .map(|(p, r)| export::BatchItem { input: p, probe: Ok(r), start: 0.0, end: r.duration, stem: plan::default_stem(p) })
+        .collect();
+    let out_dir = f.dir.join("files-cancel");
+    let work = f.dir.join("work-files-cancel");
+    let (tx, rx) = watch::channel(false);
+    let o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    let r = export::run_items(&t.ffmpeg, &caps, &items, &o, &out_dir, &work, true, rx, &mut |p| {
+        if p.item == 2 {
+            let _ = tx.send(true);
+        }
+    })
+    .await;
+    assert_eq!(r.outcomes.len(), 1);
+    assert!(matches!(r.stopped, Some((1, RunError::Cancelled))));
+    assert!(!work.exists());
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn frame_grab_is_a_png_at_source_size_with_the_colour_of_that_time() {
+    let Some((t, _, f)) = join_setup().await else { return };
+    for (time, want) in [(1.0, 0), (5.5, 1), (9.0, 2)] {
+        let out = f.dir.join(format!("grab-{time}.png"));
+        let args = crate::grab::grab_args(&f.colors, time, &out);
+        proc::run_quiet(&t.ffmpeg, &args, std::time::Duration::from_secs(30)).await.unwrap();
+        let p = probe::probe(&t.ffprobe, &out).await.unwrap();
+        let v = p.video.unwrap();
+        assert_eq!((v.width, v.height, v.codec.as_str()), (640, 360, "png"));
+        assert_eq!(hue(first_pixel(&t.ffmpeg, &out)), want, "frame at {time} s");
+    }
+}
+
+#[tokio::test]
+async fn thumbnail_comes_from_inside_the_clip_not_its_black_first_frame() {
+    let Some((t, _, f)) = join_setup().await else { return };
+    // One keyframe at 0 s: black for 0.5 s, then red for 9.5 s.
+    let clip = f.dir.join("black start.mp4");
+    ff(&t.ffmpeg, &["-f", "lavfi", "-i", "color=black:size=320x240:rate=30:duration=0.5", "-f", "lavfi", "-i", "color=red:size=320x240:rate=30:duration=9.5",
+        "-filter_complex", "[0][1]concat=n=2:v=1:a=0", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "1000", "-sc_threshold", "0"], &clip);
+    let duration = probe::probe(&t.ffprobe, &clip).await.unwrap().duration;
+    let at = library::thumb_time(duration);
+    assert!((at - 1.0).abs() < 0.05, "{at}");
+    let thumb = f.dir.join("black-start.jpg");
+    assert!(crate::grab_frame(&t.ffmpeg, &clip, at, (128, 72), &thumb, false).await);
+    assert_eq!(hue(first_pixel(&t.ffmpeg, &thumb)), 0, "thumbnail is not red");
 }

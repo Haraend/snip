@@ -5,36 +5,74 @@
 A video player that trims and compresses clips: open a clip, set in and out, Export, paste the file.
 
 - **Sidebar**: pinned folders (the OS Videos folder by default), the folder of a file you opened (pin it with one click), and **Exports**.
-- **Clip list**: a folder tree for the selected location. Subfolders come first and expand in place, to any depth; each shows how many clips it holds, and expanded folders are remembered per location. Clips show thumbnail, duration, size and date. Sort by date modified (default), date created, name (natural, case-insensitive), size or length, ascending or descending; the choice is saved. The filter box searches the whole location (up to 8 levels deep, 500 matches) and lists matches with their folder. Up/Down move, Right/Left expand and collapse, Enter opens. Thumbnails and durations are made in the background (a few at a time) for expanded folders only and cached by path + modified time + size. The list is virtualised. Hidden folders and symlinked or junctioned folders are skipped.
-- **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s.
+- **Clip list**: a folder tree for the selected location. Subfolders come first and expand in place, to any depth; each shows how many clips it holds, and expanded folders are remembered per location. Clips show thumbnail, duration, size and date. Sort by date modified (default), date created, name (natural, case-insensitive), size or length, ascending or descending; the choice is saved. The filter box searches the whole location (up to 8 levels deep, 500 matches) and lists matches with their folder. Up/Down move, Right/Left expand and collapse, Enter opens. Thumbnails and durations are made in the background (a few at a time) for expanded folders only and cached by path + modified time + size + a cache version. A thumbnail is the frame about 10% into the clip (at most 5 s), decoded exactly, so clips that start black still show something; it falls back to the first frame. The list is virtualised. Hidden folders and symlinked or junctioned folders are skipped.
+- **Selecting clips**: Ctrl/Cmd+click toggles a clip, Shift+click adds the visible clips between the last clicked one and this one, `X` toggles the focused row, Ctrl+A selects every visible clip, Esc clears. A plain click opens the clip and leaves the selection alone. The selection survives expanding, collapsing, sorting and hiding the list, and clears when the location changes. A bar at the bottom of the list shows `N selected · total size`, a summary of what an export would make (file count and the size goal per file, or the estimate), **Clear** and **Export** (Ctrl+Shift+B).
+- **Player**: play/pause, scrubbing, volume, a filmstrip timeline with a frame preview on hover, in/out handles, and "play selection" on a loop. Times are shown to 0.1 s. **Save frame** (camera button, Ctrl+Shift+S) writes the frame at the playhead as a PNG at source resolution to the export folder as `<name>-<time>.png` (for example `clip-1m23.4s.png`; never overwrites). It is extracted by ffmpeg in the background, then a toast names the file, and the file is copied to the clipboard like an export when that setting is on.
 - **Segments**: a video holds a list of segments (ranges, in time order, never overlapping), one of them active. The timeline draws all of them; the active one has the handles. With two or more, a strip under the timeline lists them (number, start–end, length, remove). Add one at the playhead (inside a segment it splits that one), delete the active one (never the last), step to the previous or next, or click one on the timeline. Opening another file resets to one full-length segment.
 - **Export**: a strip under the timeline with preset, goal, format, resolution, frame rate and audio tracks, a gear button for all export settings, and a live summary (`1280×720 · 60 fps · 3.8 Mbps · ≈ 9.6 MB`).
+- **Batch export**: Export in the selection bar runs every selected file whole, with the current export settings, as one cancellable job (`2 / 7` and the current file's percent). Each output is `<source name>-clip` and the size goal applies to each file. A file that fails (unreadable, or settings that don't fit it) is reported by name and the rest continue; cancelling keeps the finished files and removes the partial one. The result lists every file with Copy all; with the clipboard setting on, all outputs are copied. All audio tracks are used.
 - **After an export** the file is copied to the clipboard unless that is turned off in Settings (CF_HDROP on Windows, file URL on macOS, `text/uri-list` + `x-special/gnome-copied-files` on X11). The result row has Copy file, Show in folder and Open.
 
 Files open from a command-line argument (which is what a double-click does), a second launch (forwarded to the running window), macOS "Open with", drag and drop, Ctrl/Cmd+O or the Open button. The installers register Snip as an "Open with" handler for mp4, m4v, mkv, mov, webm, avi, ts/mts/m2ts, flv and wmv.
 
 ## Shortcuts
 
+Ctrl is Cmd on macOS.
+
 | Keys | Action |
 | --- | --- |
+| **Playback** | |
 | Space, K | Play / pause |
 | J / L | Back / forward 5 s |
 | ← / → | Back / forward 1 s (Shift: 5 s) |
 | , / . | Previous / next frame |
+| Home / End | Jump to start / end |
+| ↑ / ↓ | Volume up / down |
+| M | Mute |
+| Ctrl+Shift+S | Save the frame as PNG |
+| **Trim** | |
 | I / O | Set in / out of the active segment at the playhead |
 | Shift+I / Shift+O | Jump to in / out |
 | P | Play the active segment on a loop |
+| **Segments** | |
 | N | Add a segment at the playhead |
 | Delete, Backspace | Delete the active segment |
 | [ / ] | Previous / next segment (the playhead goes to its start) |
-| M | Mute |
-| Ctrl/Cmd+O | Open a file |
-| Ctrl/Cmd+E | Export |
-| Ctrl/Cmd+J | Separate files / one file (two or more segments) |
-| Ctrl/Cmd+Shift+C | Copy all files of the last export |
+| Ctrl+J | Separate files / one file (two or more segments) |
+| **Export** | |
+| Ctrl+E | Export |
+| Ctrl+Shift+E | Export without re-encoding (when the bar offers it) |
+| Ctrl+, | Export settings |
+| T | Audio tracks menu |
+| F2 | File name field |
+| Ctrl+Shift+O | Open the export folder |
+| Ctrl+Shift+C | Copy all files of the last export |
+| Ctrl+Shift+X | Cancel the running export |
+| **Clip list** | |
+| Ctrl+B | Show / hide the list |
+| Ctrl+F | Filter (Esc clears it and returns to the player) |
+| Ctrl+↓ / Ctrl+↑ | Open the next / previous clip in the list |
+| ↑ ↓ ← → Home End Enter | Move, collapse / expand, open (list focused) |
+| X | Select / deselect the focused clip |
+| Ctrl+A | Select every visible clip (list focused) |
+| Esc | Clear the selection (list focused) |
+| Ctrl+Shift+B | Export the selected clips |
+| Ctrl+C | Copy the focused or selected files (list focused) |
+| Ctrl+Shift+Enter | Show the focused clip, or the open one, in its folder |
+| Ctrl+Delete | Move the focused clip to the trash (Exports, list focused) |
+| Ctrl+Shift+L | Sort by menu |
+| Ctrl+Shift+D | Ascending / descending |
+| F5 | Refresh the list |
+| **App** | |
+| Ctrl+O | Open a file |
+| Ctrl+Shift+N | Add a folder |
+| Ctrl+1…9, Ctrl+0 | Go to a pinned folder, to Exports |
+| Ctrl+Shift+, | Settings (Esc goes back) |
 | ? | Shortcut list |
 
-Shortcuts are ignored while a text field has focus.
+The goal, format, resolution and frame rate selects and the audio tracks menu are reached with Tab; Space, Enter or ↓ opens them.
+
+Single-key shortcuts are ignored while a text field has focus.
 
 ## Export goals
 

@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { ArrowDown, ArrowUp, ChevronDown, Film, FolderOpen, PanelLeftClose, RefreshCw, Search } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type Ref, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ClipRow, FolderRow, NoteRow } from "@/components/clip-rows";
 import { EmptyState } from "@/components/shell";
@@ -8,12 +8,27 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { InputGroup } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/misc";
+import { Kbd } from "@/components/ui/misc";
 import { Tooltip } from "@/components/ui/tooltip";
-import { api, type ClipEntry, type ClipSort, errorText, type Listing, type Settings, type SortKey } from "@/lib/api";
+import { api, type ClipEntry, type ClipSort, errorText, type ExportSettings, type Listing, type PlanPreview, type Settings, type SortKey } from "@/lib/api";
 import { firstRowAt, flatten, resortByLength, type Row, rowHeight, type TreeNode } from "@/lib/clip-tree";
+import { settingsOf } from "@/lib/export-prefs";
+import * as sel from "@/lib/selection";
+import { formatMB } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
 const OVERSCAN = 8;
+/** Larger selections skip the per-file plan; the summary then shows the goal only. */
+const PLAN_LIMIT = 24;
+
+export interface ClipListHandle {
+  focusFilter(): void;
+  /** Open the next (1) or previous (-1) clip of the list. */
+  step(delta: 1 | -1): void;
+  refresh(): void;
+  openSort(): void;
+  toggleDirection(): void;
+}
 const DEFAULT_SORT: ClipSort = { key: "modified", desc: true };
 
 const SORTS: { key: SortKey; label: string; short: string }[] = [
@@ -27,6 +42,7 @@ const SORTS: { key: SortKey; label: string; short: string }[] = [
 const toNode = (l: Listing | null): TreeNode => ({ folders: l?.folders ?? [], clips: l?.clips ?? [], status: "ready" });
 
 export function ClipList({
+  ref,
   title,
   dir,
   reloadKey,
@@ -34,9 +50,16 @@ export function ClipList({
   activePath,
   canTrash,
   className,
+  hidden,
+  selection,
+  exportSettings,
+  gpu,
+  onSelection,
+  onExportFiles,
   onOpen,
   onCollapse,
 }: {
+  ref: Ref<ClipListHandle>;
   title: string;
   dir: string | null;
   /** Changes when the list should be read again. */
@@ -45,6 +68,12 @@ export function ClipList({
   activePath: string | null;
   canTrash: boolean;
   className?: string;
+  hidden: boolean;
+  selection: sel.Selection;
+  exportSettings: ExportSettings;
+  gpu: boolean;
+  onSelection: (s: sel.Selection) => void;
+  onExportFiles: (paths: string[]) => void;
   onOpen: (e: ClipEntry) => void;
   onCollapse: () => void;
 }) {
@@ -72,6 +101,9 @@ export function ClipList({
   dirRef.current = dir;
   const loadToken = useRef(0);
   const [tick, setTick] = useState(0);
+  const filterInput = useRef<HTMLInputElement>(null);
+  const [sortOpen, setSortOpen] = useState(false);
+  const [plans, setPlans] = useState<PlanPreview[] | null>(null);
 
   const setExpanded = (s: ReadonlySet<string>) => {
     expandedRef.current = s;
@@ -221,6 +253,31 @@ export function ClipList({
   const root = dir ? nodes[dir] : undefined;
   const clipCount = results ? results.length : (root?.clips.length ?? 0);
 
+  // ---------- selection ----------
+
+  const visibleClips = useMemo(() => rows.flatMap((r) => (r.kind === "clip" ? [r.entry] : [])), [rows]);
+  const picked = sel.count(selection);
+  const pickedPaths = sel.paths(selection);
+  const pickedKey = pickedPaths.join("\n");
+  const goal = exportSettings.goal;
+  useEffect(() => {
+    setPlans(null);
+    if (picked === 0 || picked > PLAN_LIMIT || goal.kind === "copy") return;
+    let stale = false;
+    const t = setTimeout(() => {
+      api.planFiles(pickedKey.split("\n"), { ...settingsOf(exportSettings), gpu }).then(
+        (p) => !stale && setPlans(p),
+        () => {},
+      );
+    }, 300);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+    // biome-ignore lint/correctness/useExhaustiveDependencies: pickedKey stands for the selection
+  }, [pickedKey, exportSettings, gpu]);
+  const summary = sel.batchSummary(picked, goal, plans);
+
   // ---------- actions ----------
 
   const toggle = (path: string) => {
@@ -252,6 +309,15 @@ export function ClipList({
     setResults((r) => r && r.filter((c) => c.path !== path));
   };
 
+  const pick = (entry: ClipEntry, ev: React.MouseEvent) => {
+    if (ev.ctrlKey || ev.metaKey) onSelection(sel.toggle(selection, entry));
+    else if (ev.shiftKey) onSelection(sel.range(selection, visibleClips, entry.path));
+    else {
+      onSelection(sel.anchorAt(selection, entry.path));
+      onOpen(entry);
+    }
+  };
+
   const moveTo = (i: number) => {
     const r = rows[i];
     const el = scroller.current;
@@ -263,6 +329,29 @@ export function ClipList({
     else if (bottom > el.scrollTop + el.clientHeight) el.scrollTop = bottom - el.clientHeight;
   };
 
+  useImperativeHandle(
+    ref,
+    () => ({
+      focusFilter: () => {
+        filterInput.current?.focus();
+        filterInput.current?.select();
+      },
+      step: (delta) => {
+        const clips = rows.filter((r) => r.kind === "clip");
+        const at = clips.findIndex((r) => r.kind === "clip" && r.entry.path === activePath);
+        const next = at < 0 ? clips[delta > 0 ? 0 : clips.length - 1] : clips[at + delta];
+        if (next?.kind !== "clip") return;
+        moveTo(rows.indexOf(next));
+        onOpen(next.entry);
+      },
+      refresh: () => setTick((t) => t + 1),
+      openSort: () => setSortOpen(true),
+      toggleDirection: () => chooseSort({ ...sortRef.current, desc: !sortRef.current.desc }),
+    }),
+    // biome-ignore lint/correctness/useExhaustiveDependencies: moveTo and chooseSort only read refs and rows
+    [rows, activePath, onOpen],
+  );
+
   const onKeyDown = (k: React.KeyboardEvent) => {
     const at = rows.findIndex((r) => r.key === cursor);
     const row = rows[at];
@@ -270,8 +359,51 @@ export function ClipList({
       for (let i = from + dir; i >= 0 && i < rows.length; i += dir) if (rows[i].kind !== "note") return i;
       return from;
     };
+    // Ctrl/Cmd/Alt chords belong to the app; Ctrl+A and Ctrl+C are the list's own.
+    const chord = k.ctrlKey || k.metaKey || k.altKey;
+    if (chord && !(k.key === "a" || k.key === "c" || k.key === "Delete" || k.key === "Enter")) return;
     let handled = true;
-    switch (k.key) {
+    switch (chord ? `chord:${k.key}` : k.key) {
+      case "chord:a":
+        if (k.altKey || k.shiftKey) return;
+        onSelection(sel.selectAll(selection, visibleClips));
+        break;
+      case "chord:c":
+        if (k.altKey || k.shiftKey) return;
+        {
+          const files = selection.items.size > 0 ? sel.paths(selection) : row?.kind === "clip" ? [row.entry.path] : [];
+          if (files.length === 0) return;
+          api.copyFiles(files).then(() => toast.success(files.length > 1 ? "Copied files to clipboard" : "Copied to clipboard"), (e) => toast.error(errorText(e)));
+        }
+        break;
+      case "chord:Delete":
+        if (k.altKey || k.shiftKey || !canTrash || row?.kind !== "clip") return;
+        api.trashFile(row.entry.path).then(
+          () => {
+            removeClip(row.entry.path);
+            toast.success("Moved to the trash");
+          },
+          (e) => toast.error(errorText(e)),
+        );
+        break;
+      case "chord:Enter":
+        if (!k.shiftKey || k.altKey || row?.kind !== "clip") return;
+        void api.reveal(row.entry.path).catch((e) => toast.error(errorText(e)));
+        break;
+      case "x":
+      case "X":
+        if (row?.kind === "clip") onSelection(sel.toggle(selection, row.entry));
+        break;
+      case "Escape":
+        if (picked > 0) onSelection(sel.clear());
+        else (k.currentTarget as HTMLElement).blur();
+        break;
+      case "Home":
+        moveTo(step(-1, 1));
+        break;
+      case "End":
+        moveTo(step(rows.length, -1));
+        break;
       case "ArrowDown":
         moveTo(at < 0 ? step(-1, 1) : step(at, 1));
         break;
@@ -298,7 +430,10 @@ export function ClipList({
       default:
         handled = false;
     }
-    if (handled) k.preventDefault();
+    if (handled) {
+      k.preventDefault();
+      k.stopPropagation();
+    }
   };
 
   const useCreated = sort.key === "created";
@@ -306,7 +441,7 @@ export function ClipList({
   const searching = filter.trim() !== "";
 
   return (
-    <div className={cn("flex min-h-0 w-72 shrink-0 flex-col border-r border-line bg-panel", className)}>
+    <div className={cn("flex min-h-0 w-72 shrink-0 flex-col border-r border-line bg-panel", className)} style={hidden ? { display: "none" } : undefined}>
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line pr-2 pl-3">
         <div className="flex min-w-0 flex-1 items-baseline gap-2">
           <h2 className="truncate text-sm font-semibold" title={dir ?? undefined}>
@@ -316,12 +451,12 @@ export function ClipList({
             {loading || !root ? "" : results ? `${clipCount} ${clipCount === 1 ? "match" : "matches"}` : `${clipCount} ${clipCount === 1 ? "clip" : "clips"}`}
           </span>
         </div>
-        <Tooltip label="Refresh">
+        <Tooltip label={<>Refresh <Kbd>F5</Kbd></>}>
           <Button variant="ghost" size="icon-sm" aria-label="Refresh" disabled={!dir} onClick={() => setTick((t) => t + 1)}>
             <RefreshCw />
           </Button>
         </Tooltip>
-        <Tooltip label="Hide list">
+        <Tooltip label={<>Hide list <Kbd>Ctrl</Kbd> <Kbd>B</Kbd></>}>
           <Button variant="ghost" size="icon-sm" aria-label="Hide list" onClick={onCollapse}>
             <PanelLeftClose />
           </Button>
@@ -331,7 +466,8 @@ export function ClipList({
         <InputGroup
           className="min-w-0 flex-1"
           icon={<Search />}
-          placeholder="Filter"
+          placeholder="Filter (Ctrl+F)"
+          ref={filterInput}
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           onKeyDown={(e) => {
@@ -339,12 +475,16 @@ export function ClipList({
               e.preventDefault();
               scroller.current?.focus();
               moveTo(0);
-            } else if (e.key === "Escape") setFilter("");
+            } else if (e.key === "Escape") {
+              e.stopPropagation();
+              setFilter("");
+              e.currentTarget.blur();
+            }
           }}
           aria-label="Filter clips"
         />
-        <DropdownMenu>
-          <Tooltip label="Sort by">
+        <DropdownMenu open={sortOpen} onOpenChange={setSortOpen}>
+          <Tooltip label={<>Sort by <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>L</Kbd></>}>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" className="w-24 justify-between px-2" aria-label="Sort by">
                 {sortLabel}
@@ -360,7 +500,7 @@ export function ClipList({
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
-        <Tooltip label={sort.desc ? "Descending" : "Ascending"}>
+        <Tooltip label={<>{sort.desc ? "Descending" : "Ascending"} <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>D</Kbd></>}>
           <Button variant="ghost" size="icon" aria-label={sort.desc ? "Descending" : "Ascending"} onClick={() => chooseSort({ ...sort, desc: !sort.desc })}>
             {sort.desc ? <ArrowDown /> : <ArrowUp />}
           </Button>
@@ -369,6 +509,7 @@ export function ClipList({
       <div
         ref={scroller}
         role="tree"
+        aria-multiselectable
         tabIndex={0}
         className="min-h-0 flex-1 overflow-y-auto outline-none"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
@@ -401,12 +542,13 @@ export function ClipList({
                   top={top}
                   depth={r.depth}
                   active={r.entry.path === activePath}
+                  selected={selection.items.has(r.entry.path)}
                   cursor={r.key === cursor}
                   useCreated={useCreated}
                   canTrash={canTrash}
-                  onOpen={(e) => {
+                  onOpen={(e, ev) => {
                     setCursor(r.key);
-                    onOpen(e);
+                    pick(e, ev);
                   }}
                   onRemoved={removeClip}
                 />
@@ -415,6 +557,28 @@ export function ClipList({
           </div>
         )}
       </div>
+      {picked > 0 && (
+        <div className="flex shrink-0 flex-col gap-1 border-t border-line p-2">
+          <div className="flex h-7 items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-sm text-fg tabular">
+              {picked} selected · {formatMB(sel.totalSize(selection))}
+            </span>
+            <Tooltip label={<>Clear selection <Kbd>Esc</Kbd></>}>
+              <Button variant="ghost" size="sm" onClick={() => onSelection(sel.clear())}>
+                Clear
+              </Button>
+            </Tooltip>
+            <Tooltip label={<>Export each file <Kbd>Ctrl</Kbd> <Kbd>Shift</Kbd> <Kbd>B</Kbd></>}>
+              <Button variant="primary" size="sm" onClick={() => onExportFiles(pickedPaths)}>
+                Export
+              </Button>
+            </Tooltip>
+          </div>
+          <span className="truncate text-2xs text-fg-muted tabular" title={summary}>
+            {summary}
+          </span>
+        </div>
+      )}
     </div>
   );
 }

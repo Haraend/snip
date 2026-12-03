@@ -68,6 +68,9 @@ export interface ExportOptions extends ExportSettings {
   gpu: boolean;
 }
 
+/** Whole-file exports: the settings, every audio track, no selection. */
+export type FilesOptions = ExportSettings & { gpu: boolean };
+
 export interface Settings {
   folders: string[] | null;
   outputDir: string | null;
@@ -238,6 +241,19 @@ export interface ExportEvent {
   outcomes?: Outcome[];
   error?: string;
   log?: string;
+  /** Files of a batch that failed while the rest went on. */
+  failures?: FileFailure[];
+  copied: boolean;
+}
+
+export interface FileFailure {
+  name: string;
+  message: string;
+}
+
+export interface SavedFrame {
+  name: string;
+  path: string;
   copied: boolean;
 }
 
@@ -288,6 +304,9 @@ export const api = {
   startJoin: (pieces: Piece[], options: ExportOptions, name: string) => invoke<string>("start_join", { pieces, options, name }),
   startSegments: (path: string, ranges: { start: number; end: number }[], options: ExportOptions, name: string) =>
     invoke<string>("start_segments", { path, ranges, options, name }),
+  planFiles: (paths: string[], options: FilesOptions) => invoke<PlanPreview[]>("plan_files", { paths, options }),
+  startFiles: (paths: string[], options: FilesOptions) => invoke<string>("start_files", { paths, options }),
+  saveFrame: (path: string, time: number) => invoke<SavedFrame>("save_frame", { path, time }),
   cancelExport: (id: string) => invoke<void>("cancel_export", { id }),
   copyFile: (path: string) => invoke<void>("copy_file", { path }),
   copyFiles: (paths: string[]) => invoke<void>("copy_files", { paths }),
