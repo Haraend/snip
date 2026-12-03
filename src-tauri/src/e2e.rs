@@ -1147,23 +1147,23 @@ async fn fades_bars_and_pop_change_the_picture_where_they_should() {
 }
 
 #[tokio::test]
-async fn vertical_crop_and_blur_make_a_9_16_picture() {
+async fn aspect_crop_and_blur_make_a_9_16_picture() {
     let Some((t, caps, f, fx)) = fx_setup().await else { return };
     let shots = shots_dir();
-    for mode in [plan::Vertical::Crop, plan::Vertical::Blur] {
+    for mode in [plan::Fill::Crop, plan::Fill::Blur] {
         let mut o = opts(0.5, 3.5, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        o.effects.vertical = mode;
+        o.effects = plan::Effects { aspect: plan::Aspect::parse("9:16").ok(), fill: mode, ..plan::Effects::default() };
         let (out, p, _) = export(&t, &caps, &f.colors, o, &format!("vert-{mode:?}")).await.unwrap();
         let v = p.video.unwrap();
         assert!(v.width % 2 == 0 && v.height % 2 == 0, "{mode:?}");
         assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.01, "{mode:?}: {}x{}", v.width, v.height);
         assert_eq!(hue(pixel_at(&t.ffmpeg, &out.output, 1.0, false)), 0, "{mode:?}: centre is the picture");
-        if mode == plan::Vertical::Blur {
+        if mode == plan::Fill::Blur {
             assert_eq!(hue(region_at(&t.ffmpeg, &out.output, 1.0, "64:64:0:0")), 0, "blur fills the top with the picture, not black");
         }
         // A detailed picture, for looking at; the resolution choice is the short side.
         let mut o = opts(0.5, 2.5, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        o.effects.vertical = mode;
+        o.effects = plan::Effects { aspect: plan::Aspect::parse("9:16").ok(), fill: mode, ..plan::Effects::default() };
         o.resolution = Pick::Value(180);
         let (real, p, _) = export(&t, &caps, &fx.a, o, &format!("vert-pic-{mode:?}")).await.unwrap();
         let v = p.video.unwrap();
@@ -1176,7 +1176,7 @@ async fn vertical_crop_and_blur_make_a_9_16_picture() {
     o.effects = plan::Effects { fade_in: 0.5, bars: true, ..plan::Effects::default() };
     export(&t, &caps, &f.colors, o, "gif-fx").await.unwrap();
     let mut o = opts(0.0, 2.0, Goal::Quality { level: Level::Medium }, Format::Gif);
-    o.effects.vertical = plan::Vertical::Crop;
+    o.effects.aspect = plan::Aspect::parse("9:16").ok();
     let (_, p, _) = export(&t, &caps, &f.colors, o, "gif-vert").await.unwrap();
     let v = p.video.unwrap();
     assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.02, "{}x{}", v.width, v.height);
@@ -1194,7 +1194,7 @@ async fn size_goal_holds_with_speed_transition_and_effects() {
     for style in [TransitionStyle::Flash, TransitionStyle::Whip, TransitionStyle::Glitch] {
         let mut o = opts(0.0, 0.0, Goal::Size { mb: 0.5 }, Format::Mp4H264);
         o.transition = tr(style, 0.5, Scope::All);
-        o.effects = plan::Effects { fade_in: 0.5, fade_out: 0.5, pop: true, sharpen: true, vertical: plan::Vertical::Blur, ..plan::Effects::default() };
+        o.effects = plan::Effects { fade_in: 0.5, fade_out: 0.5, pop: true, sharpen: true, aspect: plan::Aspect::parse("9:16").ok(), fill: plan::Fill::Blur, ..plan::Effects::default() };
         let (out, p) = run_pieces(&t, &caps, &f.dir, &[a.clone(), b.clone(), c.clone()], &o, &format!("big-{}", style.name())).await;
         let overlap = if style == TransitionStyle::Glitch { 0.0 } else { 1.0 };
         let want = 2.0 + 4.0 + 8.0 - overlap;
@@ -1203,4 +1203,78 @@ async fn size_goal_holds_with_speed_transition_and_effects() {
         let v = p.video.unwrap();
         assert!((v.width as f64 / v.height as f64 - 9.0 / 16.0).abs() < 0.01);
     }
+}
+
+/// The `default` flag of each audio stream, in order.
+fn audio_defaults(t: &Tools, file: &Path) -> Vec<u8> {
+    let out = std::process::Command::new(&t.ffprobe)
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream_disposition=default", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().parse().unwrap()).collect()
+}
+
+#[tokio::test]
+async fn separate_tracks_and_an_aspect_crop_under_a_size_limit() {
+    let Some((t, caps, f)) = setup().await else { return };
+    let limit = 250_000u64;
+    for (aspect, fill, want) in [("1:1", plan::Fill::Crop, (360, 360)), ("9:16", plan::Fill::Crop, (202, 360)), ("21:9", plan::Fill::Blur, (640, 274))] {
+        let mut o = opts(0.0, 6.0, Goal::Size { mb: limit as f64 / 1e6 }, Format::Mp4H264);
+        o.audio_mode = plan::AudioMode::Separate;
+        o.effects = plan::Effects { aspect: plan::Aspect::parse(aspect).ok(), fill, ..plan::Effects::default() };
+        let (out, p, _) = export(&t, &caps, &f.two, o, &format!("sep-{}", aspect.replace(':', "x"))).await.unwrap();
+        assert!(out.size <= limit, "{aspect}: {} bytes", out.size);
+        assert_eq!(p.audio.len(), 2, "{aspect}");
+        let v = p.video.unwrap();
+        assert_eq!((v.width, v.height), want, "{aspect}");
+        assert_eq!(audio_defaults(&t, &out.output), [1, 0], "{aspect}");
+    }
+    // The same without the shape: both tracks still there, mixed on request.
+    let mut o = opts(0.0, 6.0, Goal::Size { mb: 0.25 }, Format::Mp4H264);
+    o.audio_mode = plan::AudioMode::Separate;
+    let (out, p, _) = export(&t, &caps, &f.two, o.clone(), "sep-plain").await.unwrap();
+    assert!(out.size <= limit && p.audio.len() == 2);
+    o.audio_mode = plan::AudioMode::Mix;
+    let (_, p, _) = export(&t, &caps, &f.two, o, "sep-mix").await.unwrap();
+    assert_eq!(p.audio.len(), 1);
+}
+
+#[tokio::test]
+async fn separate_tracks_keep_their_own_sound() {
+    let Some((t, caps, f)) = setup().await else { return };
+    let freqs = [440.0, 1000.0, 2000.0];
+    let mut o = opts(0.0, 4.0, Goal::Size { mb: 1.0 }, Format::Mp4H264);
+    o.audio_mode = plan::AudioMode::Separate;
+    o.audio = Some(vec![2, 0]);
+    let (out, p, _) = export(&t, &caps, &f.three, o.clone(), "sep-tones").await.unwrap();
+    assert_eq!(p.audio.len(), 2);
+    let tone = |stream: usize| {
+        let o = std::process::Command::new(&t.ffmpeg)
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&out.output)
+            .args(["-map", &format!("0:a:{stream}"), "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+            .output()
+            .unwrap();
+        let x: Vec<f64> = o.stdout.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f64 / 32768.0).collect();
+        freqs.map(|fr| {
+            let w = 2.0 * std::f64::consts::PI * fr / 16000.0;
+            let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(r, i), (n, v)| (r + v * (w * n as f64).cos(), i + v * (w * n as f64).sin()));
+            (re * re + im * im) / (x.len() as f64).powi(2)
+        })
+    };
+    // Ticked order is the file's order: track 1 (440 Hz) first, then track 3 (2000 Hz).
+    let (a, b) = (tone(0), tone(1));
+    assert!(a[0] > 0.001 && a[2] < a[0] * 0.01, "{a:?}");
+    assert!(b[2] > 0.001 && b[0] < b[2] * 0.01, "{b:?}");
+    // A join of the same file keeps both tracks, with a transition.
+    let ps = [piece(&f.two, 0.0, 3.0), piece(&f.two, 3.0, 6.0)];
+    let mut j = opts(0.0, 0.0, Goal::Size { mb: 0.4 }, Format::Mp4H264);
+    j.audio_mode = plan::AudioMode::Separate;
+    j.transition = tr(TransitionStyle::Crossfade, 0.5, Scope::All);
+    let (out, p) = run_pieces(&t, &caps, &f.dir, &ps, &j, "sep-join").await;
+    assert_eq!(p.audio.len(), 2);
+    assert!(out.size <= 400_000, "{}", out.size);
+    assert!((p.duration - 5.5).abs() < 0.3, "{}", p.duration);
+    assert_eq!(audio_defaults(&t, &out.output), [1, 0]);
 }

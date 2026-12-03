@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::probe::Probe;
+use crate::probe::{AudioTrack, Probe};
 
 // ---------- options ----------
 
@@ -17,8 +17,10 @@ pub struct SizePreset {
 }
 
 /// Size presets offered in the UI. The only place these live; the frontend reads this list.
-/// The first one is the default goal.
-pub const SIZE_PRESETS: &[SizePreset] = &[SizePreset { mb: 10.0 }, SizePreset { mb: 50.0 }, SizePreset { mb: 500.0 }];
+pub const SIZE_PRESETS: &[SizePreset] = &[SizePreset { mb: 8.0 }, SizePreset { mb: 10.0 }, SizePreset { mb: 20.0 }, SizePreset { mb: 50.0 }, SizePreset { mb: 500.0 }];
+
+/// The size goal when none is chosen.
+pub const DEFAULT_MB: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -46,7 +48,7 @@ pub enum Goal {
 
 impl Default for Goal {
     fn default() -> Self {
-        Goal::Size { mb: SIZE_PRESETS[0].mb }
+        Goal::Size { mb: DEFAULT_MB }
     }
 }
 
@@ -116,6 +118,17 @@ pub enum AudioCodec {
     Opus,
     Mp3,
     Copy,
+}
+
+/// What several ticked audio tracks become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    /// One mixed track.
+    #[default]
+    Mix,
+    /// One output track per ticked track.
+    Separate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -237,30 +250,103 @@ pub struct Transition {
     pub scope: Scope,
 }
 
+/// A picture shape "W:H" (two positive numbers, at most 4:1 or 1:4).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Aspect {
+    w: f64,
+    h: f64,
+}
+
+impl Aspect {
+    pub fn parse(t: &str) -> Result<Aspect, String> {
+        let bad = || "Aspect ratio must be like 16:9".to_string();
+        let (w, h) = t.split_once(':').ok_or_else(bad)?;
+        let (w, h) = (w.trim().parse::<f64>().map_err(|_| bad())?, h.trim().parse::<f64>().map_err(|_| bad())?);
+        if !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && (0.25 - 1e-9..=4.0 + 1e-9).contains(&(w / h))) {
+            return Err(bad());
+        }
+        Ok(Aspect { w, h })
+    }
+
+    fn ratio(self) -> f64 {
+        self.w / self.h
+    }
+}
+
+impl TryFrom<String> for Aspect {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        Aspect::parse(&s)
+    }
+}
+
+impl From<Aspect> for String {
+    fn from(a: Aspect) -> String {
+        format!("{}:{}", num(a.w), num(a.h))
+    }
+}
+
+/// How a picture is made to fit an aspect ratio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum Vertical {
+pub enum Fill {
+    /// Cut the picture, centred, to the shape.
     #[default]
-    Off,
     Crop,
+    /// The whole picture over a blurred copy that fills the frame.
     Blur,
 }
 
 /// Finishing touches on the final picture and sound.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize, Default)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", try_from = "EffectsWire")]
 pub struct Effects {
     pub fade_in: f64,
     pub fade_out: f64,
     pub bars: bool,
     pub pop: bool,
     pub sharpen: bool,
-    pub vertical: Vertical,
+    /// Output shape; `None` keeps the source's.
+    pub aspect: Option<Aspect>,
+    pub fill: Fill,
+}
+
+/// `Effects` as received: also the old `vertical: "crop" | "blur"`, read as 9:16 with that fill.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct EffectsWire {
+    fade_in: f64,
+    fade_out: f64,
+    bars: bool,
+    pop: bool,
+    sharpen: bool,
+    aspect: Option<Aspect>,
+    fill: Option<Fill>,
+    vertical: Option<String>,
+}
+
+impl TryFrom<EffectsWire> for Effects {
+    type Error = String;
+    fn try_from(w: EffectsWire) -> Result<Self, String> {
+        let (mut aspect, mut fill) = (w.aspect, w.fill);
+        match w.vertical.as_deref() {
+            None | Some("off") => {}
+            Some(v @ ("crop" | "blur")) if aspect.is_none() => {
+                aspect = Some(Aspect { w: 9.0, h: 16.0 });
+                fill = fill.or(Some(if v == "blur" { Fill::Blur } else { Fill::Crop }));
+            }
+            Some("crop" | "blur") => {}
+            Some(v) => return Err(format!("Invalid vertical mode \"{v}\"")),
+        }
+        Ok(Effects { fade_in: w.fade_in, fade_out: w.fade_out, bars: w.bars, pop: w.pop, sharpen: w.sharpen, aspect, fill: fill.unwrap_or_default() })
+    }
 }
 
 impl Effects {
     pub fn any(&self) -> bool {
-        *self != Effects::default()
+        let fill = if self.aspect.is_some() { self.fill } else { Fill::default() };
+        Effects { fill, ..*self } != Effects::default()
     }
 }
 
@@ -280,6 +366,8 @@ pub struct ExportOptions {
     pub format: Format,
     /// Audio tracks to include (0-based among the audio streams); `None` is all, empty is none.
     pub audio: Option<Vec<usize>>,
+    /// Several ticked tracks: mixed into one, or each kept as its own track.
+    pub audio_mode: AudioMode,
     /// Use a verified hardware encoder when one exists (the Settings switch).
     pub gpu: bool,
     pub speed: Speed,
@@ -326,6 +414,7 @@ impl Default for ExportOptions {
             fps: Pick::Auto,
             format: Format::Mp4H264,
             audio: None,
+            audio_mode: AudioMode::Mix,
             gpu: true,
             speed: Speed::Balanced,
             encoder: "auto".into(),
@@ -449,12 +538,12 @@ pub fn unavailable_transitions(caps: &Caps) -> Vec<String> {
 }
 
 pub fn unavailable_effects(caps: &Caps) -> Vec<String> {
-    ["fadeIn", "fadeOut", "bars", "pop", "sharpen", "vertical"].into_iter().filter(|n| !effects_ok(n, caps)).map(String::from).collect()
+    ["fadeIn", "fadeOut", "bars", "pop", "sharpen", "aspect"].into_iter().filter(|n| !effects_ok(n, caps)).map(String::from).collect()
 }
 
 /// The first effect that is on but missing from this build.
 fn missing_effect(e: &Effects, caps: &Caps) -> Option<&'static str> {
-    [(e.fade_in > 0.0, "fadeIn"), (e.fade_out > 0.0, "fadeOut"), (e.bars, "bars"), (e.pop, "pop"), (e.sharpen, "sharpen"), (e.vertical != Vertical::Off, "vertical")]
+    [(e.fade_in > 0.0, "fadeIn"), (e.fade_out > 0.0, "fadeOut"), (e.bars, "bars"), (e.pop, "pop"), (e.sharpen, "sharpen"), (e.aspect.is_some(), "aspect")]
         .into_iter()
         .find(|(on, n)| *on && !effects_ok(n, caps))
         .map(|(_, n)| n)
@@ -686,13 +775,14 @@ fn fmt_time(x: f64) -> String {
     format!("{}:{:02}", t / 60, t % 60)
 }
 
-/// (video bps, audio bps) for `target_bytes` over `length` seconds.
-pub fn split_budget(target_bytes: u64, length: f64, has_audio: bool, audio_kbps: Option<u32>) -> Result<(f64, u64), String> {
+/// (video bps, audio bps) for `target_bytes` over `length` seconds. `audio_kbps` is the total
+/// across the `tracks` audio tracks; without it every track gets the bitrate one would.
+pub fn split_budget(target_bytes: u64, length: f64, has_audio: bool, audio_kbps: Option<u32>, tracks: u32) -> Result<(f64, u64), String> {
     if length <= 0.0 {
         return Err("Select a range first".into());
     }
     let total = target_bytes as f64 * 8.0 * SAFETY / length;
-    let audio = if has_audio { audio_kbps.map(|k| k as u64 * 1000).unwrap_or_else(|| audio_bps_for(total)) } else { 0 };
+    let audio = if has_audio { audio_kbps.map(|k| k as u64 * 1000).unwrap_or_else(|| audio_bps_for(total) * tracks.max(1) as u64) } else { 0 };
     let video = total - audio as f64;
     if video < MIN_VIDEO_BPS {
         let need = (MIN_VIDEO_BPS + audio as f64) * length / 8.0 / SAFETY / 1e6;
@@ -740,7 +830,10 @@ pub struct Summary {
     pub height: Option<u32>,
     pub fps: Option<f64>,
     pub video_kbps: Option<u32>,
+    /// Total across the output's audio tracks.
     pub audio_kbps: Option<u32>,
+    /// Audio tracks the output will have.
+    pub audio_tracks: usize,
     pub length: f64,
     /// Expected output size; for quality goals a rough estimate.
     pub estimated_bytes: Option<u64>,
@@ -784,7 +877,7 @@ pub struct Plan {
     video_graph: Option<String>,
     audio_graph: Option<String>,
     vmap: Option<String>,
-    amap: Option<String>,
+    amap: Vec<String>,
     video: Vec<String>,
     rate: Rate,
     audio: Vec<String>,
@@ -952,7 +1045,7 @@ impl Plan {
         if let Some(g) = graph(true) {
             push(&mut a, &["-filter_complex".into(), g]);
         }
-        for m in [&self.vmap, &self.amap].into_iter().flatten() {
+        for m in self.vmap.iter().chain(&self.amap) {
             push(&mut a, &["-map".into(), m.clone()]);
         }
         push(&mut a, &video(two.then_some(2)));
@@ -980,9 +1073,10 @@ fn selected_tracks(p: &Probe, o: &ExportOptions) -> Result<Vec<usize>, String> {
     Ok(v)
 }
 
-/// The selected audio: what to `-map`, the filter graph that makes it, the widest source layout.
+/// The selected audio: what to `-map` (one per output track), the filter graph that makes it, the
+/// widest source layout.
 struct AudioMap {
-    map: String,
+    maps: Vec<String>,
     graph: Option<String>,
     channels: u32,
     tracks: Vec<usize>,
@@ -1068,12 +1162,43 @@ fn audio_filters(o: &ExportOptions, speed: f64, volume: f64, length: f64) -> Vec
     af
 }
 
+/// Whether several ticked tracks stay separate: asked for, and the output can hold them (MP3 and
+/// M4A are made of one mix; a GIF has no audio).
+fn keeps_separate(o: &ExportOptions) -> bool {
+    o.audio_mode == AudioMode::Separate && (o.goal == Goal::Copy || !matches!(o.format, Format::Mp3 | Format::M4a | Format::Gif))
+}
+
+/// `-disposition` arguments making the first of `n` audio tracks the default.
+fn default_track(n: usize) -> Vec<String> {
+    if n < 2 {
+        return vec![];
+    }
+    let mut v = s(&["-disposition:a:0", "default"]);
+    for k in 1..n {
+        v.extend([format!("-disposition:a:{k}"), "0".into()]);
+    }
+    v
+}
+
 fn audio_mapping(p: &Probe, o: &ExportOptions, af: Vec<String>) -> Result<Option<AudioMap>, String> {
     let tracks = selected_tracks(p, o)?;
     if tracks.is_empty() {
         return Ok(None);
     }
     let channels = tracks.iter().map(|i| p.audio[*i].channels).max().unwrap_or(2);
+    if tracks.len() > 1 && keeps_separate(o) {
+        let mut maps = Vec::new();
+        let mut parts = Vec::new();
+        for (k, i) in tracks.iter().enumerate() {
+            if af.is_empty() {
+                maps.push(format!("0:a:{i}"));
+            } else {
+                maps.push(format!("[a{k}]"));
+                parts.push(format!("[0:a:{i}]{}[a{k}]", af.join(",")));
+            }
+        }
+        return Ok(Some(AudioMap { maps, graph: (!parts.is_empty()).then(|| parts.join(";")), channels, tracks }));
+    }
     let (map, graph) = match tracks.len() {
         1 if af.is_empty() => (format!("0:a:{}", tracks[0]), None),
         1 => ("[a]".into(), Some(format!("[0:a:{}]{}[a]", tracks[0], af.join(",")))),
@@ -1088,7 +1213,7 @@ fn audio_mapping(p: &Probe, o: &ExportOptions, af: Vec<String>) -> Result<Option
             ("[a]".into(), Some(g))
         }
     };
-    Ok(Some(AudioMap { map, graph, channels, tracks }))
+    Ok(Some(AudioMap { maps: vec![map], graph, channels, tracks }))
 }
 
 fn audio_encode(codec: &str, kbps: u32, src_channels: u32, ch: Channels) -> Vec<String> {
@@ -1138,25 +1263,30 @@ fn container_for(f: Format, over: Option<Container>) -> Result<Container, String
     }
 }
 
-/// `-c:a` arguments for a video export and the bitrate to show (None when copied).
+/// `-c:a` arguments for a video export and the total bitrate to show (None when copied);
+/// `auto_kbps` is for one track. Every output track is encoded like a single one.
 fn audio_out(p: &Probe, o: &ExportOptions, am: &AudioMap, c: Container, auto_kbps: u32, size_goal: bool, caps: &Caps) -> Result<(Vec<String>, Option<u32>), String> {
+    let n = am.maps.len();
     let filtered = am.graph.is_some() || o.channels != Channels::Auto;
-    let src = (am.tracks.len() == 1).then(|| &p.audio[am.tracks[0]]);
+    let srcs: Vec<&AudioTrack> = am.tracks.iter().map(|i| &p.audio[*i]).collect();
+    let fit = srcs.iter().find(|t| !audio_copy_fits(c, &t.codec));
     let copy = match o.audio_codec {
         AudioCodec::Copy => {
-            let Some(t) = src.filter(|_| !filtered) else {
+            if filtered || srcs.is_empty() {
                 return Err("Copying audio needs one track and no gain, normalising or channel change".into());
-            };
-            if !audio_copy_fits(c, &t.codec) {
+            }
+            if let Some(t) = fit {
                 return Err(format!("{} audio can't be copied into {}", t.codec.to_uppercase(), c.label()));
             }
             true
         }
-        AudioCodec::Auto => !filtered && !size_goal && o.audio_kbps.is_none() && src.is_some_and(|t| audio_copy_fits(c, &t.codec)),
+        AudioCodec::Auto => !filtered && !size_goal && o.audio_kbps.is_none() && !srcs.is_empty() && fit.is_none(),
         _ => false,
     };
     if copy {
-        return Ok((s(&["-c:a", "copy"]), src.and_then(|t| t.bitrate).map(|b| (b / 1000) as u32)));
+        let mut args = s(&["-c:a", "copy"]);
+        args.extend(default_track(n));
+        return Ok((args, srcs.iter().map(|t| t.bitrate).sum::<Option<u64>>().map(|b| (b / 1000) as u32)));
     }
     let (codec, name) = match o.audio_codec {
         AudioCodec::Aac => ("aac", "AAC"),
@@ -1179,7 +1309,9 @@ fn audio_out(p: &Probe, o: &ExportOptions, am: &AudioMap, c: Container, auto_kbp
     if codec == "libmp3lame" {
         kbps = snap_mp3(kbps);
     }
-    Ok((audio_encode(codec, kbps, am.channels, o.channels), Some(kbps)))
+    let mut args = audio_encode(codec, kbps, am.channels, o.channels);
+    args.extend(default_track(n));
+    Ok((args, Some(kbps * n as u32)))
 }
 
 /// Containers a stream copy can go into, by codec.
@@ -1247,12 +1379,23 @@ fn join_tracks(j: &Join, o: &ExportOptions) -> Vec<Vec<usize>> {
         .collect()
 }
 
+/// The tracks a join keeps separate: how many each piece supplies, when they all supply the same
+/// number (at least two) and the output can hold them.
+fn join_separate(tracks: &[Vec<usize>], o: &ExportOptions) -> Option<usize> {
+    let n = tracks.first()?.len();
+    (n >= 2 && keeps_separate(o) && tracks.iter().all(|t| t.len() == n)).then_some(n)
+}
+
 /// Audio of a join: present when any piece has a ticked track. The graph is filled in later.
 fn join_audio_map(j: &Join, o: &ExportOptions) -> Option<AudioMap> {
     let tracks = join_tracks(j, o);
     let (i, t) = tracks.iter().enumerate().find(|(_, t)| !t.is_empty())?;
     let channels = t.iter().map(|k| j.probes[i].audio[*k].channels).max().unwrap_or(2);
-    Some(AudioMap { map: "[a]".into(), graph: Some(String::new()), channels, tracks: vec![] })
+    let maps = match join_separate(&tracks, o) {
+        Some(n) => (0..n).map(|k| format!("[o{k}]")).collect(),
+        None => vec!["[a]".into()],
+    };
+    Some(AudioMap { maps, graph: Some(String::new()), channels, tracks: vec![] })
 }
 
 /// How one boundary between two joined pieces is made.
@@ -1416,8 +1559,10 @@ fn join_video_graph(pieces: &[Piece], speeds: &[f64], lens: &[f64], pre: &[Strin
 /// Per-piece audio (the ticked tracks mixed, 48 kHz, one layout, exactly the piece's length,
 /// then its speed and volume; silence when the piece has none), joined, then the whole's
 /// gain/normalisation/fades `af`, into `[a]`. Overlapping boundaries crossfade; the others cut.
+/// With `sep` = k, each piece supplies only its k-th ticked track, and the result is `[o<k>]`.
 #[allow(clippy::too_many_arguments)]
-fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64], tracks: &[Vec<usize>], mono: bool, af: &[String], kinds: &[Kind]) -> String {
+fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64], tracks: &[Vec<usize>], sep: Option<usize>, mono: bool, af: &[String], kinds: &[Kind]) -> String {
+    let sfx = sep.map(|k| format!("t{k}")).unwrap_or_default();
     let layout = if mono { "mono" } else { "stereo" };
     let fmt = format!("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts={layout}");
     let mut g: Vec<String> = pieces
@@ -1425,12 +1570,16 @@ fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64]
         .zip(tracks)
         .enumerate()
         .map(|(i, (pc, t))| {
+            let t = &match sep {
+                Some(k) => vec![t[k]],
+                None => t.clone(),
+            };
             let len = format!("{:.3}", pc.length());
             let own = piece_audio(speeds[i], vols[i]);
             let own = if own.is_empty() { String::new() } else { format!(",{}", own.join(",")) };
-            let tail = format!("{fmt},apad=whole_dur={len},atrim=duration={len},asetpts=PTS-STARTPTS{own}[a{i}]");
+            let tail = format!("{fmt},apad=whole_dur={len},atrim=duration={len},asetpts=PTS-STARTPTS{own}[a{i}{sfx}]");
             match t.len() {
-                0 => format!("anullsrc=r=48000:cl={layout},atrim=duration={:.3},asetpts=PTS-STARTPTS[a{i}]", lens[i]),
+                0 => format!("anullsrc=r=48000:cl={layout},atrim=duration={:.3},asetpts=PTS-STARTPTS[a{i}{sfx}]", lens[i]),
                 1 => format!("[{i}:a:{}]{tail}", t[0]),
                 n => {
                     let ins: String = t.iter().map(|k| format!("[{i}:a:{k}]")).collect();
@@ -1440,59 +1589,66 @@ fn join_audio_graph(pieces: &[Piece], speeds: &[f64], vols: &[f64], lens: &[f64]
         })
         .collect();
     let n = pieces.len();
-    let last = if af.is_empty() { "[a]" } else { "[ac]" };
+    let fin = sep.map_or_else(|| "[a]".to_string(), |k| format!("[o{k}]"));
+    let ac = format!("[ac{sfx}]");
+    let last = if af.is_empty() { fin.clone() } else { ac.clone() };
     if kinds.iter().all(|k| *k == Kind::Hard) {
-        let ins: String = (0..n).map(|i| format!("[a{i}]")).collect();
+        let ins: String = (0..n).map(|i| format!("[a{i}{sfx}]")).collect();
         g.push(format!("{ins}concat=n={n}:v=0:a=1{last}"));
     } else {
         for i in 1..n {
-            let from = if i == 1 { "[a0]".to_string() } else { format!("[y{}]", i - 1) };
-            let to = if i == n - 1 { last.to_string() } else { format!("[y{i}]") };
+            let from = if i == 1 { format!("[a0{sfx}]") } else { format!("[y{}{sfx}]", i - 1) };
+            let to = if i == n - 1 { last.clone() } else { format!("[y{i}{sfx}]") };
             match kinds[i - 1] {
-                Kind::Overlap(_, d) => g.push(format!("{from}[a{i}]acrossfade=d={d:.3}:c1=tri:c2=tri{to}")),
-                _ => g.push(format!("{from}[a{i}]concat=n=2:v=0:a=1{to}")),
+                Kind::Overlap(_, d) => g.push(format!("{from}[a{i}{sfx}]acrossfade=d={d:.3}:c1=tri:c2=tri{to}")),
+                _ => g.push(format!("{from}[a{i}{sfx}]concat=n=2:v=0:a=1{to}")),
             }
         }
     }
     if !af.is_empty() {
-        g.push(format!("[ac]{}[a]", af.join(",")));
+        g.push(format!("{ac}{}{fin}", af.join(",")));
     }
     g.join(";")
 }
 
-/// The 9:16 frame a source frame becomes: the centre of it, or all of it over a blurred copy.
-fn vertical_frame((w, h): (u32, u32), mode: Vertical) -> (u32, u32) {
-    match mode {
-        Vertical::Crop => {
-            if w * 16 > h * 9 {
-                ((h * 9 / 16) & !1, h)
-            } else {
-                (w, (w * 16 / 9) & !1)
-            }
+/// A picture made to another shape: how, and the frame it has before any scaling.
+type Shape = (Fill, (u32, u32));
+
+/// The frame a source frame becomes at the effects' aspect ratio, `None` when that is the frame
+/// itself. Crop: the largest even box of the shape inside it. Blur: as short as the source, scaled
+/// down when that is longer than the source's long side.
+fn reframe(e: &Effects, (w, h): (u32, u32)) -> Option<Shape> {
+    let a = e.aspect?;
+    let frame = match e.fill {
+        Fill::Crop => {
+            let fit = |side: u32, num: f64, den: f64| (((side as f64 * num / den + 1e-6).floor() as u32) & !1).max(2);
+            if w as f64 / h as f64 > a.ratio() { (fit(h, a.w, a.h), h) } else { (w, fit(w, a.h, a.w)) }
         }
-        _ => {
-            let s = w.min(h) & !1;
-            (s, even(s as f64 * 16.0 / 9.0))
+        Fill::Blur => {
+            let short = w.min(h) as f64;
+            let (bw, bh) = if a.ratio() >= 1.0 { (short * a.ratio(), short) } else { (short, short / a.ratio()) };
+            let k = (w.max(h) as f64 / bw.max(bh)).min(1.0);
+            (even(bw * k), even(bh * k))
         }
-    }
+    };
+    (frame != (w, h)).then_some((e.fill, frame))
 }
 
-/// Picture effects after the pieces are one: `head` filters, then (when vertical) the 9:16 frame
-/// from `frame` at `out`, then `tail`, as one graph from `inl` to `outl`. A tail ending in its own
-/// labels (the GIF split) passes `""`.
-fn fx_graph(inl: &str, head: &[String], mode: Vertical, frame: (u32, u32), out: (u32, u32), tail: &[String], outl: &str) -> String {
+/// Picture effects after the pieces are one: `head` filters, then (when reframed) the new shape at
+/// `out`, then `tail`, as one graph from `inl` to `outl`. A tail ending in its own labels (the GIF
+/// split) passes `""`.
+fn fx_graph(inl: &str, head: &[String], shape: Option<Shape>, out: (u32, u32), tail: &[String], outl: &str) -> String {
     let mut f: Vec<String> = head.to_vec();
-    match mode {
-        Vertical::Off => {}
-        Vertical::Crop => {
-            let c = vertical_frame(frame, mode);
+    match shape {
+        None => {}
+        Some((Fill::Crop, c)) => {
             f.push(format!("crop={}:{}", c.0, c.1));
             if c != out {
                 f.push(format!("scale={}:{}", out.0, out.1));
             }
             f.push("setsar=1".into());
         }
-        Vertical::Blur => {
+        Some((Fill::Blur, _)) => {
             let (ow, oh) = out;
             let (sw, sh) = (even(ow as f64 / 4.0), even(oh as f64 / 4.0));
             let mut g = if f.is_empty() { String::new() } else { format!("{},", f.join(",")) };
@@ -1510,8 +1666,8 @@ fn fx_graph(inl: &str, head: &[String], mode: Vertical, frame: (u32, u32), out: 
     format!("{inl}{}{outl}", f.join(","))
 }
 
-/// The filters after the picture is final: colour, sharpness, letterbox bars, fades.
-fn picture_tail(o: &ExportOptions, out: (u32, u32), length: f64) -> Vec<String> {
+/// The filters after the picture is final: colour, sharpness, letterbox bars (not on a reframed picture), fades.
+fn picture_tail(o: &ExportOptions, out: (u32, u32), reframed: bool, length: f64) -> Vec<String> {
     let e = &o.effects;
     let mut t: Vec<String> = Vec::new();
     if e.pop {
@@ -1520,7 +1676,7 @@ fn picture_tail(o: &ExportOptions, out: (u32, u32), length: f64) -> Vec<String> 
     if e.sharpen {
         t.push("unsharp=5:5:0.8:5:5:0".into());
     }
-    if e.bars && e.vertical == Vertical::Off {
+    if e.bars && !reframed {
         let bar = (((out.1 as f64 - out.0 as f64 / 2.35) / 2.0) as i64).max(0) as u32 & !1;
         if bar > 0 {
             t.push(format!("drawbox=x=0:y=0:w={}:h={bar}:color=black:t=fill", out.0));
@@ -1538,11 +1694,13 @@ fn picture_tail(o: &ExportOptions, out: (u32, u32), length: f64) -> Vec<String> 
 }
 
 /// What decides whether pieces can be stream-copied into one file.
-type CopySig = (Option<(String, u32, u32)>, Option<(String, u32, u32)>);
+type CopySig = (Option<(String, u32, u32)>, Vec<(String, u32, u32)>);
 
-fn copy_sig(p: &Probe, tracks: &[usize]) -> CopySig {
+/// Of the audio, the first ticked track (the others are mixed in), or all of them when separate.
+fn copy_sig(p: &Probe, tracks: &[usize], separate: bool) -> CopySig {
     let v = p.video.as_ref().map(|v| (v.codec.clone(), v.width, v.height));
-    let a = tracks.first().map(|i| (p.audio[*i].codec.clone(), p.audio[*i].channels, p.audio[*i].sample_rate));
+    let n = if separate { tracks.len() } else { tracks.len().min(1) };
+    let a = tracks[..n].iter().map(|i| (p.audio[*i].codec.clone(), p.audio[*i].channels, p.audio[*i].sample_rate)).collect();
     (v, a)
 }
 
@@ -1557,7 +1715,7 @@ fn build_copy_join(j: &Join, o: &ExportOptions, caps: &Caps, length: f64) -> Res
         if cut.ext != cuts.first().map_or(cut.ext, |f| f.ext) {
             return Err("Stream copy needs pieces that fit the same container".into());
         }
-        if copy_sig(pr, &tracks[i]) != copy_sig(j.probes[0], &tracks[0]) {
+        if copy_sig(pr, &tracks[i], keeps_separate(o)) != copy_sig(j.probes[0], &tracks[0], keeps_separate(o)) {
             return Err("Stream copy needs pieces with the same codecs, size and audio".into());
         }
         cuts.push(cut);
@@ -1605,7 +1763,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         None => vec![],
     };
     if let Some(n) = missing_effect(&o.effects, caps) {
-        return Err(format!("{} isn't available in this ffmpeg build", if n == "vertical" { "Vertical" } else { n }));
+        return Err(format!("{} isn't available in this ffmpeg build", if n == "aspect" { "Aspect ratio" } else { n }));
     }
     let all_one = speeds.iter().all(|s| is_one(*s));
     let mut src_length = o.end - o.start;
@@ -1679,7 +1837,12 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
     let join_ag = match (&join, &amap) {
         (Some(j), Some(a)) => {
             let mono = o.channels == Channels::Mono || (o.channels == Channels::Auto && a.channels == 1);
-            Some(join_audio_graph(j.pieces, &speeds, &vols, &lens, &join_tracks(j, o), mono, &audio_filters(o, 1.0, 1.0, length), &kinds))
+            let (tracks, af) = (join_tracks(j, o), audio_filters(o, 1.0, 1.0, length));
+            let graph = |sep| join_audio_graph(j.pieces, &speeds, &vols, &lens, &tracks, sep, mono, &af, &kinds);
+            Some(match a.maps.len() {
+                1 => graph(None),
+                n => (0..n).map(|k| graph(Some(k))).collect::<Vec<_>>().join(";"),
+            })
         }
         _ => None,
     };
@@ -1693,7 +1856,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         video_graph: None,
         audio_graph: None,
         vmap: None,
-        amap: None,
+        amap: vec![],
         video: vec![],
         rate: Rate::None,
         audio: vec![],
@@ -1728,7 +1891,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         let Some(v) = &p.video else { return Err("Keep original quality needs a video stream".into()) };
         let reencode_audio = amap.as_ref().is_some_and(|a| a.graph.is_some() || o.channels != Channels::Auto);
         let audio_codecs: Vec<&str> = match &amap {
-            Some(a) if a.tracks.len() == 1 && !reencode_audio => vec![p.audio[a.tracks[0]].codec.as_str()],
+            Some(a) if !reencode_audio => a.tracks.iter().map(|i| p.audio[*i].codec.as_str()).collect(),
             _ => vec![],
         };
         plan.ext = copy_container(p, &audio_codecs);
@@ -1740,15 +1903,18 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         match amap {
             None => plan.audio = s(&["-an"]),
             Some(a) => {
-                plan.amap = Some(a.map);
+                let n = a.maps.len();
+                plan.summary.audio_tracks = n;
+                plan.amap = a.maps;
                 if reencode_audio {
                     plan.audio_graph = a.graph;
                     let codec = if plan.ext == "webm" { "libopus" } else { "aac" };
                     plan.audio = audio_encode(codec, 160, a.channels, o.channels);
-                    plan.summary.audio_kbps = Some(160);
+                    plan.summary.audio_kbps = Some(160 * n as u32);
                 } else {
                     plan.audio = s(&["-c:a", "copy"]);
                 }
+                plan.audio.extend(default_track(n));
             }
         }
         plan.muxer = s(&["-avoid_negative_ts", "make_zero"]);
@@ -1796,7 +1962,8 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 kbps = snap_mp3(kbps);
             }
             plan.ext = ext;
-            plan.amap = Some(a.map);
+            plan.summary.audio_tracks = 1;
+            plan.amap = a.maps;
             plan.audio_graph = join_ag.or(a.graph);
             plan.video = s(&["-vn"]);
             plan.audio = audio_encode(codec, kbps, a.channels, o.channels);
@@ -1819,9 +1986,9 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 return Err(why);
             }
             let mut display = v.display_size();
-            let vmode = o.effects.vertical;
-            if vmode != Vertical::Off {
-                display = vertical_frame((display.0 / 2 * 2, display.1 / 2 * 2), vmode);
+            let shape = reframe(&o.effects, (display.0 / 2 * 2, display.1 / 2 * 2));
+            if let Some((_, f)) = shape {
+                display = f;
             }
             let src_fps = v.fps.max(1.0);
             let mut fps = match o.fps {
@@ -1851,18 +2018,16 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 head.push(format!("setpts=(PTS-STARTPTS)/{}", num(speed)));
             }
             head.push(format!("fps={fps}"));
-            if vmode == Vertical::Off && width < display.0 {
+            if shape.is_none() && width < display.0 {
                 head.push(format!("scale={width}:-2:flags=lanczos"));
             }
-            let mut tail = picture_tail(o, (width, height), length);
+            let mut tail = picture_tail(o, (width, height), shape.is_some(), length);
             tail.push("split[s0][s1]".into());
-            let src_frame = v.display_size();
-            let src_frame = (src_frame.0 / 2 * 2, src_frame.1 / 2 * 2);
             plan.ext = "gif";
             plan.vmap = Some("[v]".into());
             plan.video_graph = Some(format!(
                 "{};[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[v]",
-                fx_graph("[0:v:0]", &head, vmode, src_frame, (width, height), &tail, "")
+                fx_graph("[0:v:0]", &head, shape, (width, height), &tail, "")
             ));
             plan.video = s(&["-c:v", "gif"]);
             plan.audio = s(&["-an"]);
@@ -1931,11 +2096,11 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         chain.push("vflip".into());
     }
     let pre = chain.clone();
-    // Vertical output: the 9:16 frame is the picture's size from here on.
-    let vmode = o.effects.vertical;
+    // A reframed picture: the new frame is the picture's size from here on.
     let src_frame = (disp.0 / 2 * 2, disp.1 / 2 * 2);
-    if vmode != Vertical::Off {
-        disp = vertical_frame(src_frame, vmode);
+    let shape = reframe(&o.effects, src_frame);
+    if let Some((_, f)) = shape {
+        disp = f;
     }
     let src_short = disp.0.min(disp.1);
     let custom: Option<(u32, u32)> = match (o.width.filter(|x| *x > 0), o.height.filter(|x| *x > 0)) {
@@ -1965,13 +2130,14 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         }
     };
 
+    let n_audio = amap.as_ref().map_or(0, |a| a.maps.len()) as u32;
     let (short, fps) = match o.goal {
         Goal::Size { .. } => {
             let override_kbps = match (o.audio_codec, &amap) {
-                (AudioCodec::Copy, Some(a)) if a.tracks.len() == 1 => Some(p.audio[a.tracks[0]].bitrate.map(|b| (b / 1000) as u32).unwrap_or(128)),
-                _ => user_akbps,
+                (AudioCodec::Copy, Some(a)) if !a.tracks.is_empty() => Some(a.tracks.iter().map(|i| p.audio[*i].bitrate.map(|b| (b / 1000) as u32).unwrap_or(128)).sum()),
+                _ => user_akbps.map(|k| k * n_audio),
             };
-            let (video_bps, audio_bps) = split_budget(target.unwrap_or(0), length, has_audio, override_kbps)?;
+            let (video_bps, audio_bps) = split_budget(target.unwrap_or(0), length, has_audio, override_kbps, n_audio)?;
             let src_cap = v.bitrate.or(p.bitrate.map(|b| b.saturating_sub(audio_bps))).map(|b| (b as f64).max(MIN_VIDEO_BPS));
             let video_bps = video_bps.min(src_cap.unwrap_or(f64::MAX)).min(MAX_VIDEO_BPS);
             let pick = steps
@@ -1986,11 +2152,11 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
             }
             plan.summary.estimated_bytes = Some(((video_bps + audio_bps as f64) * length / 8.0) as u64);
             plan.summary.estimate_exact = true;
-            let first_audio: Vec<&str> = match &amap {
-                Some(a) if a.tracks.len() == 1 => vec![p.audio[a.tracks[0]].codec.as_str()],
+            let copied_audio: Vec<&str> = match &amap {
+                Some(a) if a.maps.len() == a.tracks.len() => a.tracks.iter().map(|i| p.audio[*i].codec.as_str()).collect(),
                 _ => vec![],
             };
-            plan.summary.copy_fits = copy_bytes.is_some_and(|b| (b as f64) <= target.unwrap_or(0) as f64 * SAFETY) && copy_container(p, &first_audio) == "mp4";
+            plan.summary.copy_fits = copy_bytes.is_some_and(|b| (b as f64) <= target.unwrap_or(0) as f64 * SAFETY) && copy_container(p, &copied_audio) == "mp4";
             plan.two_pass = two_pass(&enc);
             pick
         }
@@ -2001,7 +2167,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 .copied()
                 .find(|(sh, f)| bpp(video_bps, size_at(*sh), *f) >= codec.min_bpp())
                 .unwrap_or_else(|| *steps.last().unwrap_or(&(src_short, src_fps)));
-            let akbps = akbps_table(1);
+            let akbps = akbps_table(1) * n_audio;
             plan.rate = Rate::Bitrate(video_bps as u64);
             plan.summary.video_kbps = Some((video_bps / 1000.0) as u32);
             if has_audio {
@@ -2030,7 +2196,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
                 Some(a) => Rate::Fixed(a),
                 None => Rate::Bitrate(est_bps.max(MIN_VIDEO_BPS) as u64),
             };
-            let akbps = akbps_table(level_idx);
+            let akbps = akbps_table(level_idx) * n_audio;
             if has_audio {
                 plan.summary.audio_kbps = Some(akbps);
             }
@@ -2048,7 +2214,7 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
     if !joined && (fps + 0.01 < src_fps || !is_one(speed)) {
         chain.push(format!("fps={}", fmt_fps(fps)));
     }
-    let scaling = !joined && vmode == Vertical::Off;
+    let scaling = !joined && shape.is_none();
     let out = if let Some(c) = custom {
         if c != disp && scaling {
             chain.push(format!("scale={}:{}", c.0, c.1));
@@ -2065,27 +2231,28 @@ fn build_inner(p: &Probe, o: &ExportOptions, caps: &Caps, join: Option<Join>) ->
         }
         (disp.0 / 2 * 2, disp.1 / 2 * 2)
     };
-    let tail = picture_tail(o, out, length);
+    let tail = picture_tail(o, out, shape.is_some(), length);
     if let Some(j) = &join {
-        // The pieces are joined at the source frame size when the output is vertical.
-        let size = if vmode == Vertical::Off { out } else { src_frame };
+        // The pieces are joined at the source frame size when the output is reframed.
+        let size = if shape.is_none() { out } else { src_frame };
         let (g, post) = join_video_graph(j.pieces, &speeds, &lens, &pre, fps, size, &kinds, "[j]");
-        let staged = vmode != Vertical::Off || !tail.is_empty() || !post.is_empty();
-        plan.video_graph = Some(if staged { format!("{g};{}", fx_graph("[j]", &post, vmode, size, out, &tail, "[v]")) } else { g.replace("[j]", "[v]") });
+        let staged = shape.is_some() || !tail.is_empty() || !post.is_empty();
+        plan.video_graph = Some(if staged { format!("{g};{}", fx_graph("[j]", &post, shape, out, &tail, "[v]")) } else { g.replace("[j]", "[v]") });
         plan.vmap = Some("[v]".into());
-    } else if chain.is_empty() && tail.is_empty() && vmode == Vertical::Off {
+    } else if chain.is_empty() && tail.is_empty() && shape.is_none() {
         plan.vmap = Some("0:v:0".into());
     } else {
-        plan.video_graph = Some(fx_graph("[0:v:0]", &chain, vmode, src_frame, out, &tail, "[v]"));
+        plan.video_graph = Some(fx_graph("[0:v:0]", &chain, shape, out, &tail, "[v]"));
         plan.vmap = Some("[v]".into());
     }
     plan.video = encoder_base(&enc, o.speed, matches!(container, Container::Mp4 | Container::Mov));
     match amap {
         None => plan.audio = s(&["-an"]),
         Some(a) => {
-            let (args, kbps) = audio_out(p, o, &a, container, plan.summary.audio_kbps.unwrap_or(128), size_goal, caps)?;
+            let (args, kbps) = audio_out(p, o, &a, container, plan.summary.audio_kbps.unwrap_or(128) / n_audio, size_goal, caps)?;
             plan.summary.audio_kbps = kbps.or(plan.summary.audio_kbps.filter(|_| size_goal));
-            plan.amap = Some(a.map);
+            plan.summary.audio_tracks = a.maps.len();
+            plan.amap = a.maps;
             plan.audio_graph = join_ag.or(a.graph);
             plan.audio = args;
         }
@@ -2158,7 +2325,7 @@ pub fn unique_path(dir: &Path, stem: &str, ext: &str, exists: impl Fn(&Path) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probe::{AudioTrack, VideoInfo};
+    use crate::probe::VideoInfo;
 
     fn track(codec: &str, channels: u32) -> AudioTrack {
         AudioTrack { codec: codec.into(), channels, sample_rate: 48000, bitrate: None, title: None }
@@ -2210,18 +2377,18 @@ mod tests {
     #[test]
     fn budget_maths() {
         // 30 s into 10 MB: 2.56 Mbps total, 128k audio.
-        let (v, a) = split_budget(10_000_000, 30.0, true, None).unwrap();
+        let (v, a) = split_budget(10_000_000, 30.0, true, None, 1).unwrap();
         assert_eq!(a, 128_000);
         assert!((v + a as f64 - 10_000_000.0 * 8.0 * SAFETY / 30.0).abs() < 1.0);
         // Low budgets get less audio.
-        assert_eq!(split_budget(10_000_000, 300.0, true, None).unwrap().1, 64_000);
-        assert_eq!(split_budget(10_000_000, 30.0, false, None).unwrap().1, 0);
+        assert_eq!(split_budget(10_000_000, 300.0, true, None, 1).unwrap().1, 64_000);
+        assert_eq!(split_budget(10_000_000, 30.0, false, None, 1).unwrap().1, 0);
         // Impossible.
-        let e = split_budget(1_000_000, 600.0, true, None).unwrap_err();
+        let e = split_budget(1_000_000, 600.0, true, None, 1).unwrap_err();
         assert!(e.contains("too small for 10:00") && e.contains("needs at least"), "{e}");
         // Total bits always within the safety margin.
         for (mb, len) in [(10.0, 30.0), (10.0, 300.0), (50.0, 61.0), (500.0, 3600.0)] {
-            let (v, a) = split_budget((mb * 1e6) as u64, len, true, None).unwrap();
+            let (v, a) = split_budget((mb * 1e6) as u64, len, true, None, 1).unwrap();
             assert!((v + a as f64) * len / 8.0 <= mb * 1e6 * SAFETY + 1.0);
         }
     }
@@ -2264,7 +2431,7 @@ mod tests {
     fn size_goal_h264_two_pass_exact_argv() {
         let p = clip(120.0, 1920, 1080, 60.0, vec![track("aac", 2)]);
         let plan = build(&p, &opts(10.0, 40.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
-        let (v, _) = split_budget(10_000_000, 30.0, true, None).unwrap();
+        let (v, _) = split_budget(10_000_000, 30.0, true, None, 1).unwrap();
         let vk = (v / 1000.0).round() as u64;
         assert_eq!(plan.ext, "mp4");
         assert_eq!(plan.summary.action, "Two-pass H.264");
@@ -3213,7 +3380,7 @@ mod tests {
     fn effect_filters_in_order() {
         let p = src();
         let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        o.effects = Effects { fade_in: 1.0, fade_out: 2.0, bars: true, pop: true, sharpen: true, vertical: Vertical::Off };
+        o.effects = Effects { fade_in: 1.0, fade_out: 2.0, bars: true, pop: true, sharpen: true, aspect: None, fill: Fill::Crop };
         let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
         // 1920x1080: bars of (1080 - 1920/2.35) / 2 = 131 -> 130 px, after the colour work, fades last.
         assert!(
@@ -3240,7 +3407,7 @@ mod tests {
         assert!(graph_of(&g).contains("[a0][a1]concat=n=2:v=0:a=1[ac];[ac]afade=t=out:st=7:d=1[a]"), "{g}");
         // A build without the filters refuses what is on, and only that.
         let bare = Caps { filters: ["fade", "afade"].map(String::from).into(), ..caps() };
-        assert_eq!(unavailable_effects(&bare), ["bars", "pop", "sharpen", "vertical"]);
+        assert_eq!(unavailable_effects(&bare), ["bars", "pop", "sharpen", "aspect"]);
         assert!(unavailable_effects(&caps()).is_empty());
         let mut e = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
         e.effects.fade_in = 1.0;
@@ -3250,10 +3417,10 @@ mod tests {
     }
 
     #[test]
-    fn vertical_output_dimensions_and_graphs() {
+    fn aspect_9_16_dimensions_and_graphs() {
         let p = src();
         let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        o.effects.vertical = Vertical::Crop;
+        o.effects.aspect = Aspect::parse("9:16").ok();
         let plan = build(&p, &o, &caps()).unwrap();
         // 1920x1080 -> the centre 606x1080 (even, 9:16 to within a pixel), no scaling at source size.
         assert_eq!((plan.summary.width, plan.summary.height), (Some(606), Some(1080)));
@@ -3266,7 +3433,7 @@ mod tests {
         o.resolution = Pick::Value(1080);
         assert_eq!(build(&p, &o, &caps()).unwrap().summary.width, Some(606));
         // Blur: the whole picture over a blurred, zoomed copy, at 1080 x 1920.
-        o.effects.vertical = Vertical::Blur;
+        o.effects.fill = Fill::Blur;
         o.resolution = Pick::Auto;
         let plan = build(&p, &o, &caps()).unwrap();
         assert_eq!((plan.summary.width, plan.summary.height), (Some(1080), Some(1920)));
@@ -3283,13 +3450,13 @@ mod tests {
         // A portrait source: crop takes the middle band of its height.
         let tall = clip(60.0, 1080, 2400, 30.0, vec![]);
         let mut c = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        c.effects.vertical = Vertical::Crop;
+        c.effects.aspect = Aspect::parse("9:16").ok();
         assert_eq!(build(&tall, &c, &caps()).unwrap().summary.height, Some(1920));
         // Auto's ladder works on the vertical pixel count: 10 MB / 60 s fits 720p30 as 1280x720
         // but only the smaller vertical frame is chosen from the same bits.
         let mut s = opts(0.0, 60.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
         let flat = build(&p, &s, &caps()).unwrap();
-        s.effects.vertical = Vertical::Crop;
+        s.effects.aspect = Aspect::parse("9:16").ok();
         let vert = build(&p, &s, &caps()).unwrap();
         let px = |x: &Plan| x.summary.width.unwrap() as f64 * x.summary.height.unwrap() as f64 * x.summary.fps.unwrap();
         assert!(px(&vert) < px(&flat) || vert.summary.height >= flat.summary.height, "{:?} {:?}", vert.summary, flat.summary);
@@ -3298,11 +3465,11 @@ mod tests {
         // Joined pieces are joined at the source frame, then made vertical; GIF too.
         let ps = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
         let mut j = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-        j.effects.vertical = Vertical::Crop;
+        j.effects.aspect = Aspect::parse("9:16").ok();
         let g = jargv(&join(&ps, &[&p, &p], &j).unwrap()).remove(0);
         assert!(graph_of(&g).contains("scale=1920:1080:force_original_aspect_ratio") && graph_of(&g).contains("[j];[j]crop=606:1080,setsar=1[v]"), "{g}");
         let mut gif = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Gif);
-        gif.effects = Effects { vertical: Vertical::Crop, fade_in: 0.5, ..Effects::default() };
+        gif.effects = Effects { aspect: Aspect::parse("9:16").ok(), fade_in: 0.5, ..Effects::default() };
         let plan = build(&p, &gif, &caps()).unwrap();
         assert_eq!((plan.summary.width, plan.summary.height), (Some(480), Some(856)));
         assert!(argv(&plan)[0].contains("[0:v:0]fps=15,crop=606:1080,scale=480:856,setsar=1,fade=t=in:st=0:d=0.5,split[s0][s1];[s0]palettegen"), "{}", argv(&plan)[0]);
@@ -3316,7 +3483,7 @@ mod tests {
         .unwrap();
         assert_eq!((o.playback_speed, o.volume, o.speed), (Some(2.0), Some(0.5), Speed::Balanced));
         assert_eq!(o.transition, tr(TransitionStyle::Whip, 0.3, Scope::All));
-        assert_eq!(o.effects, Effects { fade_in: 1.0, bars: true, vertical: Vertical::Blur, ..Effects::default() });
+        assert_eq!(o.effects, Effects { fade_in: 1.0, bars: true, aspect: Aspect::parse("9:16").ok(), fill: Fill::Blur, ..Effects::default() });
         // The encoder preset is still the string `speed`; null effects and speed are off.
         let o: ExportOptions = serde_json::from_str(r#"{"speed":"smallest","playbackSpeed":1.5,"effects":null,"transition":null}"#).unwrap();
         assert_eq!((o.speed, o.playback_speed, o.effects.any(), o.transition), (Speed::Smallest, Some(1.5), false, None));
@@ -3329,5 +3496,373 @@ mod tests {
         assert_eq!(serde_json::from_str::<Piece>(r#"{"input":"a.mp4","start":1,"end":2}"#).unwrap().speed, None);
         let back: ExportOptions = serde_json::from_str(&serde_json::to_string(&ExportOptions::default()).unwrap()).unwrap();
         assert_eq!(back, ExportOptions::default());
+    }
+
+    // ---------- aspect ratio ----------
+
+    fn aspect(t: &str) -> Option<Aspect> {
+        Some(Aspect::parse(t).unwrap())
+    }
+    fn shaped(t: &str, fill: Fill) -> Effects {
+        Effects { aspect: aspect(t), fill, ..Effects::default() }
+    }
+    fn frame_of(t: &str, fill: Fill, src: (u32, u32)) -> Option<(u32, u32)> {
+        reframe(&shaped(t, fill), src).map(|s| s.1)
+    }
+
+    #[test]
+    fn aspect_strings() {
+        for ok in ["16:9", "21:9", "2.39:1", "9:16", "4:1", "1:4", " 3 : 2 ", "1.5:1"] {
+            assert!(Aspect::parse(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "16", "0:9", "-1:2", "a:b", "5:1", "1:5", "16:0", "nan:1", "inf:1", "16:9:1", ":9", "16:"] {
+            assert_eq!(Aspect::parse(bad).unwrap_err(), "Aspect ratio must be like 16:9", "{bad}");
+        }
+        let e: Effects = serde_json::from_str(r#"{"aspect":"2.39:1","fill":"blur"}"#).unwrap();
+        assert_eq!((e.aspect, e.fill), (aspect("2.39:1"), Fill::Blur));
+        assert_eq!(serde_json::to_value(e).unwrap()["aspect"], "2.39:1");
+        let err = serde_json::from_str::<ExportOptions>(r#"{"effects":{"aspect":"7:1"}}"#).unwrap_err().to_string();
+        assert!(err.contains("Aspect ratio must be like 16:9"), "{err}");
+        let e: Effects = serde_json::from_str(r#"{"aspect":null}"#).unwrap();
+        assert_eq!((e.aspect, e.fill, e.any()), (None, Fill::Crop, false));
+        // Blur without a shape is still no effect.
+        let e: Effects = serde_json::from_str(r#"{"fill":"blur"}"#).unwrap();
+        assert!(!e.any());
+    }
+
+    #[test]
+    fn the_old_vertical_field_is_still_read() {
+        let e: Effects = serde_json::from_str(r#"{"vertical":"crop"}"#).unwrap();
+        assert_eq!((e.aspect, e.fill), (aspect("9:16"), Fill::Crop));
+        let e: Effects = serde_json::from_str(r#"{"vertical":"blur","pop":true}"#).unwrap();
+        assert_eq!((e.aspect, e.fill, e.pop), (aspect("9:16"), Fill::Blur, true));
+        let e: Effects = serde_json::from_str(r#"{"vertical":"off"}"#).unwrap();
+        assert_eq!(e, Effects::default());
+        // The new field wins when both arrive.
+        let e: Effects = serde_json::from_str(r#"{"vertical":"blur","aspect":"1:1"}"#).unwrap();
+        assert_eq!((e.aspect, e.fill), (aspect("1:1"), Fill::Crop));
+        assert!(serde_json::from_str::<Effects>(r#"{"vertical":"sideways"}"#).is_err());
+        let o: ExportOptions = serde_json::from_str(r#"{"effects":{"vertical":"crop"}}"#).unwrap();
+        assert_eq!(o.effects.aspect, aspect("9:16"));
+    }
+
+    #[test]
+    fn frames_for_each_shape_and_fill() {
+        let hd = (1920, 1080);
+        // Crop: the largest even box of the shape inside the picture.
+        assert_eq!(frame_of("9:16", Fill::Crop, hd), Some((606, 1080)));
+        assert_eq!(frame_of("1:1", Fill::Crop, hd), Some((1080, 1080)));
+        assert_eq!(frame_of("2.39:1", Fill::Crop, hd), Some((1920, 802)));
+        assert_eq!(frame_of("21:9", Fill::Crop, (2560, 1440)), Some((2560, 1096)));
+        assert_eq!(frame_of("16:9", Fill::Crop, (3440, 1440)), Some((2560, 1440)));
+        assert_eq!(frame_of("9:16", Fill::Crop, (1080, 2400)), Some((1080, 1920)));
+        assert_eq!(frame_of("4:1", Fill::Crop, (1000, 1000)), Some((1000, 250)));
+        // Blur: as short as the source, no longer than its long side.
+        assert_eq!(frame_of("9:16", Fill::Blur, hd), Some((1080, 1920)));
+        assert_eq!(frame_of("1:1", Fill::Blur, hd), Some((1080, 1080)));
+        assert_eq!(frame_of("21:9", Fill::Blur, hd), Some((1920, 822)));
+        assert_eq!(frame_of("2.39:1", Fill::Blur, hd), Some((1920, 804)));
+        assert_eq!(frame_of("16:9", Fill::Blur, (3440, 1440)), Some((2560, 1440)));
+        assert_eq!(frame_of("21:9", Fill::Blur, (3440, 1440)), Some((3360, 1440)));
+        assert_eq!(frame_of("16:9", Fill::Blur, (1080, 1920)), Some((1920, 1080)));
+        assert_eq!(frame_of("4:3", Fill::Blur, (1080, 1080)), Some((1080, 810)));
+        // Already that shape: nothing to do.
+        assert_eq!(frame_of("16:9", Fill::Crop, hd), None);
+        assert_eq!(frame_of("16:9", Fill::Blur, hd), None);
+        assert_eq!(frame_of("1:1", Fill::Crop, (1080, 1080)), None);
+        assert_eq!(frame_of("1:1", Fill::Blur, (1080, 1080)), None);
+        assert_eq!(frame_of("9:16", Fill::Blur, (1080, 1920)), None);
+        assert_eq!(reframe(&Effects::default(), hd), None);
+        for fill in [Fill::Crop, Fill::Blur] {
+            for t in ["16:9", "21:9", "9:16", "1:1", "2.39:1", "4:3", "1:4", "4:1"] {
+                for src in [hd, (3440, 1440), (1080, 2400), (1000, 1000), (1366, 768)] {
+                    let Some((w, h)) = frame_of(t, fill, src) else { continue };
+                    assert!(w % 2 == 0 && h % 2 == 0 && w >= 2 && h >= 2, "{t} {fill:?} {src:?}: {w}x{h}");
+                    if fill == Fill::Crop {
+                        assert!(w <= src.0 && h <= src.1, "{t} {src:?}: {w}x{h}");
+                    } else {
+                        assert!(w.max(h) <= src.0.max(src.1) && w.min(h) <= src.0.min(src.1), "{t} {src:?}: {w}x{h}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shapes_in_plans() {
+        let ultra = clip(60.0, 3440, 1440, 60.0, vec![]);
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects = shaped("16:9", Fill::Crop);
+        let plan = build(&ultra, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(2560), Some(1440)));
+        assert!(argv(&plan)[0].contains("[0:v:0]crop=2560:1440,setsar=1[v]"), "{}", argv(&plan)[0]);
+        // The resolution setting is the short side of the new frame.
+        o.resolution = Pick::Value(720);
+        let plan = build(&ultra, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(1280), Some(720)));
+        assert!(argv(&plan)[0].contains("crop=2560:1440,scale=1280:720,setsar=1[v]"), "{}", argv(&plan)[0]);
+        // A custom width keeps the new shape.
+        o.resolution = Pick::Auto;
+        o.width = Some(1000);
+        assert_eq!((build(&ultra, &o, &caps()).unwrap().summary.width, build(&ultra, &o, &caps()).unwrap().summary.height), (Some(1000), Some(562)));
+        // Blur to 21:9 of 1080p: 1920x822 over the blurred picture.
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        o.effects = shaped("21:9", Fill::Blur);
+        let plan = build(&src(), &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(1920), Some(822)));
+        assert!(argv(&plan)[0].contains("scale=1920:822[bg];[b1]scale=1920:822:force_original_aspect_ratio=decrease"), "{}", argv(&plan)[0]);
+        // A matching shape changes nothing, bars included.
+        let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let plain = argv(&build(&src(), &o, &caps()).unwrap());
+        o.effects = shaped("16:9", Fill::Blur);
+        assert_eq!(argv(&build(&src(), &o, &caps()).unwrap()), plain);
+        o.effects.bars = true;
+        assert!(argv(&build(&src(), &o, &caps()).unwrap())[0].contains("drawbox"));
+        // GIF and joins follow the shape too.
+        let mut gif = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Gif);
+        gif.effects = shaped("1:1", Fill::Crop);
+        let plan = build(&src(), &gif, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(480), Some(480)));
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)];
+        let mut j = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        j.effects = shaped("1:1", Fill::Crop);
+        let plan = join(&ps, &[&src(), &src()], &j).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(1080), Some(1080)));
+        assert!(graph_of(&jargv(&plan)[0]).contains("[j];[j]crop=1080:1080,setsar=1[v]"));
+        // Not with stream copy.
+        let mut c = opts(0.0, 10.0, Goal::Copy, Format::Mp4H264);
+        c.effects = shaped("1:1", Fill::Crop);
+        assert_eq!(build(&src(), &c, &caps()).unwrap_err(), "Effects need re-encoding");
+        // Missing filters name the effect.
+        let bare = Caps { filters: ["scale"].map(String::from).into(), ..caps() };
+        o.effects = shaped("1:1", Fill::Crop);
+        assert_eq!(build(&src(), &o, &bare).unwrap_err(), "Aspect ratio isn't available in this ffmpeg build");
+    }
+
+    // ---------- separate audio tracks ----------
+
+    fn multi(n: usize) -> Probe {
+        clip(60.0, 1920, 1080, 60.0, (0..n).map(|_| track("aac", 2)).collect())
+    }
+    fn sep(mut o: ExportOptions) -> ExportOptions {
+        o.audio_mode = AudioMode::Separate;
+        o
+    }
+    const DEFAULTS: &str = "-disposition:a:0 default -disposition:a:1 0";
+
+    #[test]
+    fn separate_tracks_each_get_the_single_track_treatment() {
+        let p = multi(3);
+        let base = opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        // Copied as they are: no mixing, no re-encode, the first is the default.
+        let plan = build(&p, &sep(base.clone()), &caps()).unwrap();
+        let a = argv(&plan).remove(0);
+        assert!(a.contains("-map 0:v:0 -map 0:a:0 -map 0:a:1 -map 0:a:2") && !a.contains("amix"), "{a}");
+        assert!(a.contains(&format!("-c:a copy {DEFAULTS} -disposition:a:2 0")), "{a}");
+        assert_eq!(plan.summary.audio_tracks, 3);
+        // Ticked ones only, in order.
+        let mut o = sep(base.clone());
+        o.audio = Some(vec![2, 0]);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert!(argv(&plan)[0].contains("-map 0:a:0 -map 0:a:2 -c:v"), "{}", argv(&plan)[0]);
+        assert_eq!(plan.summary.audio_tracks, 2);
+        // Gain, normalise, channels and fades run on every track.
+        let mut o = sep(base.clone());
+        o.audio = Some(vec![0, 1]);
+        o.gain_db = 6.0;
+        o.effects.fade_in = 1.0;
+        o.channels = Channels::Mono;
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert!(a.contains("[0:a:0]volume=6dB,afade=t=in:st=0:d=1[a0];[0:a:1]volume=6dB,afade=t=in:st=0:d=1[a1]"), "{a}");
+        assert!(a.contains("-map [a0] -map [a1]") && a.contains("-c:a aac -b:a 160k -ac 1 -disposition:a:0 default -disposition:a:1 0"), "{a}");
+        // Speed and volume of the selection.
+        o.playback_speed = Some(2.0);
+        o.volume = Some(0.5);
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert!(a.contains("[0:a:0]atempo=2,volume=0.5,volume=6dB,afade"), "{a}");
+        assert!(a.contains("[0:a:1]atempo=2,volume=0.5,volume=6dB,afade"), "{a}");
+        // Normalising too.
+        let mut o = sep(base.clone());
+        o.normalize = true;
+        let a = argv(&build(&p, &o, &caps()).unwrap()).remove(0);
+        assert_eq!(a.matches("loudnorm").count(), 3, "{a}");
+        // Mix is today's single track.
+        o.audio_mode = AudioMode::Mix;
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!(plan.summary.audio_tracks, 1);
+        assert!(argv(&plan)[0].contains("amix=inputs=3"));
+    }
+
+    #[test]
+    fn one_ticked_track_is_the_same_in_both_modes() {
+        let p = multi(3);
+        for goal in [Goal::Size { mb: 10.0 }, Goal::Quality { level: Level::Low }, Goal::Copy] {
+            for tick in [vec![1], vec![]] {
+                let mut o = opts(0.0, 10.0, goal, Format::Mp4H264);
+                o.audio = Some(tick.clone());
+                let (m, s) = (build(&p, &o, &caps()).unwrap(), build(&p, &sep(o.clone()), &caps()).unwrap());
+                assert_eq!((argv(&m), &m.summary), (argv(&s), &s.summary), "{goal:?} {tick:?}");
+                assert_eq!(m.summary.audio_tracks, tick.len());
+            }
+        }
+        let mono = clip(60.0, 1920, 1080, 60.0, vec![track("aac", 2)]);
+        let o = opts(0.0, 10.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        assert_eq!(argv(&build(&mono, &o, &caps()).unwrap()), argv(&build(&mono, &sep(o), &caps()).unwrap()));
+    }
+
+    #[test]
+    fn separate_tracks_share_the_size_budget() {
+        let p = multi(2);
+        let one = opts(0.0, 60.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        let mixed = build(&p, &one, &caps()).unwrap();
+        let two = build(&p, &sep(one.clone()), &caps()).unwrap();
+        assert_eq!((mixed.summary.audio_kbps, mixed.summary.audio_tracks), (Some(128), 1));
+        assert_eq!((two.summary.audio_kbps, two.summary.audio_tracks), (Some(256), 2));
+        assert!(two.video_bps().unwrap() + 128_000 < mixed.video_bps().unwrap() + 1000);
+        // The whole still fits: video + both tracks within the goal.
+        let bits = two.video_bps().unwrap() + two.audio_bps();
+        assert!(bits as f64 * 60.0 / 8.0 <= 10e6 * SAFETY + 1.0, "{bits}");
+        let runs = argv(&two);
+        assert_eq!(runs.len(), 2, "two-pass");
+        assert!(runs[0].contains("-an -f null") && !runs[0].contains("-map 0:a"), "{}", runs[0]);
+        assert!(runs[1].contains("-map 0:a:0 -map 0:a:1") && runs[1].contains(&format!("-c:a aac -b:a 128k {DEFAULTS}")), "{}", runs[1]);
+        // A chosen bitrate is per track.
+        let mut o = sep(one.clone());
+        o.audio_kbps = Some(96);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!(plan.summary.audio_kbps, Some(192));
+        assert!(argv(&plan)[1].contains("-b:a 96k"), "{}", argv(&plan)[1]);
+        // Retries take the total into account.
+        let shrunk = two.with_video_bps(1_000_000);
+        assert_eq!(shrunk.audio_bps(), 256_000);
+        // Too small for the tracks: say so.
+        let tight = opts(0.0, 600.0, Goal::Size { mb: 4.0 }, Format::Mp4H264);
+        assert!(build(&multi(3), &sep(tight), &caps()).is_err());
+        // Webm gets Opus on every track; other goals count the tracks too.
+        let mut w = sep(opts(0.0, 10.0, Goal::Bitrate { kbps: 2000 }, Format::WebmVp9));
+        w.audio = Some(vec![0, 1]);
+        let plan = build(&p, &w, &caps()).unwrap();
+        assert_eq!(plan.summary.audio_kbps, Some(224));
+        assert!(argv(&plan).last().unwrap().contains("-c:a libopus -b:a 112k"), "{}", argv(&plan)[1]);
+        let q = sep(opts(0.0, 10.0, Goal::Quality { level: Level::High }, Format::Mp4H264));
+        let mut q = ExportOptions { audio_kbps: Some(160), ..q };
+        q.audio = None;
+        let plan = build(&p, &q, &caps()).unwrap();
+        assert_eq!(plan.summary.audio_kbps, Some(320));
+        let est = plan.summary.estimated_bytes.unwrap() as f64;
+        assert!(est > 320_000.0 * 10.0 / 8.0, "{est}");
+    }
+
+    #[test]
+    fn separate_tracks_stream_copy() {
+        let p = multi(2);
+        let o = opts(0.0, 10.0, Goal::Copy, Format::Mp4H264);
+        let plan = build(&p, &sep(o.clone()), &caps()).unwrap();
+        let a = argv(&plan).remove(0);
+        assert!(a.contains("-map 0:v:0 -map 0:a:0 -map 0:a:1 -c:v copy -c:a copy") && a.contains(DEFAULTS) && !a.contains("filter_complex"), "{a}");
+        assert_eq!((plan.summary.audio_tracks, plan.summary.audio_kbps), (2, None));
+        // Mixing needs a re-encode of the mix; with a gain, so does each separate track.
+        let mixed = build(&p, &o, &caps()).unwrap();
+        assert!(argv(&mixed)[0].contains("amix") && argv(&mixed)[0].contains("-c:a aac -b:a 160k"));
+        assert_eq!(mixed.summary.audio_tracks, 1);
+        let mut g = sep(o.clone());
+        g.gain_db = 3.0;
+        let plan = build(&p, &g, &caps()).unwrap();
+        assert!(argv(&plan)[0].contains("[0:a:0]volume=3dB[a0];[0:a:1]volume=3dB[a1]") && argv(&plan)[0].contains("-c:a aac -b:a 160k"), "{}", argv(&plan)[0]);
+        assert_eq!((plan.summary.audio_tracks, plan.summary.audio_kbps), (2, Some(320)));
+        // A copy join keeps every track of every piece.
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 10.0, 14.0)];
+        let plan = join(&ps, &[&p, &p], &sep(o.clone())).unwrap();
+        assert!(plan.is_copy_join());
+        assert!(jargv(&plan)[0].contains("-map 0:a:0 -map 0:a:1") && plan.summary.audio_tracks == 2);
+        // Pieces with different track counts can't be concatenated as they are.
+        let one = multi(1);
+        assert!(join(&ps, &[&p, &one], &sep(o)).is_err());
+        // Copying audio into a re-encoded video: every track, as is.
+        let mut c = sep(opts(0.0, 10.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264));
+        c.audio_codec = AudioCodec::Copy;
+        let a = argv(&build(&p, &c, &caps()).unwrap()).remove(0);
+        assert!(a.contains("-map 0:a:0 -map 0:a:1 -c:v") && a.contains("-c:a copy"), "{a}");
+        let odd = clip(60.0, 1920, 1080, 60.0, vec![track("aac", 2), track("dts", 6)]);
+        assert_eq!(build(&odd, &c, &caps()).unwrap_err(), "DTS audio can't be copied into MP4");
+    }
+
+    #[test]
+    fn separate_falls_back_to_a_mix_where_one_stream_is_all_there_is() {
+        let p = multi(2);
+        for format in [Format::Mp3, Format::M4a] {
+            let plan = build(&p, &sep(opts(0.0, 10.0, Goal::Size { mb: 1.0 }, format)), &caps()).unwrap();
+            assert!(argv(&plan)[0].contains("amix=inputs=2") && argv(&plan)[0].contains("-map [a]"), "{}", argv(&plan)[0]);
+            assert_eq!(plan.summary.audio_tracks, 1);
+        }
+        let plan = build(&p, &sep(opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Gif)), &caps()).unwrap();
+        assert_eq!(plan.summary.audio_tracks, 0);
+        let none = build(&clip(60.0, 1920, 1080, 60.0, vec![]), &sep(opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264)), &caps()).unwrap();
+        assert_eq!(none.summary.audio_tracks, 0);
+        let mut off = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        off.audio = Some(vec![]);
+        assert_eq!(build(&p, &sep(off), &caps()).unwrap().summary.audio_tracks, 0);
+        let o: ExportOptions = serde_json::from_str(r#"{"audioMode":"separate"}"#).unwrap();
+        assert_eq!(o.audio_mode, AudioMode::Separate);
+        assert_eq!(ExportOptions::default().audio_mode, AudioMode::Mix);
+    }
+
+    #[test]
+    fn joins_keep_tracks_separate_when_every_piece_has_them() {
+        let p = multi(2);
+        let ps = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 10.0, 14.0)];
+        let o = opts(0.0, 0.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+        let plan = join(&ps, &[&p, &p], &sep(o.clone())).unwrap();
+        let g = jargv(&plan).remove(0);
+        assert!(g.contains("-map [v] -map [o0] -map [o1]") && g.contains(DEFAULTS), "{g}");
+        let gr = graph_of(&g);
+        assert!(gr.contains("[0:a:0]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad=whole_dur=4.000,atrim=duration=4.000,asetpts=PTS-STARTPTS[a0t0]"), "{gr}");
+        assert!(gr.contains("[1:a:1]aformat") && gr.contains("[a1t1]") && !gr.contains("amix"), "{gr}");
+        assert!(gr.contains("[a0t0][a1t0]concat=n=2:v=0:a=1[o0]") && gr.contains("[a0t1][a1t1]concat=n=2:v=0:a=1[o1]"), "{gr}");
+        assert_eq!(plan.summary.audio_tracks, 2);
+        // Transitions apply to every track, then the gain.
+        let mut t = sep(o.clone());
+        t.transition = tr(TransitionStyle::Crossfade, 0.5, Scope::All);
+        t.gain_db = 3.0;
+        let plan = join(&ps, &[&p, &p], &t).unwrap();
+        let gr = jargv(&plan).remove(0);
+        let gr = graph_of(&gr);
+        assert!(gr.contains("[a0t0][a1t0]acrossfade=d=0.500:c1=tri:c2=tri[act0];[act0]volume=3dB[o0]"), "{gr}");
+        assert!(gr.contains("[a0t1][a1t1]acrossfade=d=0.500:c1=tri:c2=tri[act1];[act1]volume=3dB[o1]"), "{gr}");
+        // Three pieces: the chain labels stay apart per track.
+        let three = [piece("a.mp4", 0.0, 4.0), piece("a.mp4", 5.0, 9.0), piece("a.mp4", 10.0, 14.0)];
+        let plan = join(&three, &[&p, &p, &p], &sep(t.clone())).unwrap();
+        let gr = jargv(&plan).remove(0);
+        assert!(graph_of(&gr).contains("[a0t1][a1t1]acrossfade=d=0.500:c1=tri:c2=tri[y1t1];[y1t1][a2t1]acrossfade=d=0.500:c1=tri:c2=tri[act1]"), "{gr}");
+        // Size goal: the audio budget counts both tracks.
+        let size = opts(0.0, 0.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        let plan = join(&ps, &[&p, &p], &sep(size.clone())).unwrap();
+        assert_eq!((plan.summary.audio_kbps, plan.summary.audio_tracks), (Some(256), 2));
+        assert!(jargv(&plan)[1].contains(&format!("-c:a aac -b:a 128k {DEFAULTS}")));
+        // Files that each have the tracks: separate too.
+        let q = multi(2);
+        let plan = join(&[piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)], &[&p, &q], &sep(o.clone())).unwrap();
+        assert_eq!(plan.summary.audio_tracks, 2);
+        assert!(graph_of(&jargv(&plan)[0]).contains("[1:a:0]aformat") && graph_of(&jargv(&plan)[0]).contains("[o1]"));
+        // A piece that can't supply them all: one mixed track, said so.
+        for other in [multi(1), multi(0), multi(3)] {
+            let plan = join(&[piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)], &[&p, &other], &sep(o.clone())).unwrap();
+            assert_eq!(plan.summary.audio_tracks, 1, "{}", other.audio.len());
+            assert!(jargv(&plan)[0].contains("-map [a]") && !jargv(&plan)[0].contains("-disposition"), "{}", jargv(&plan)[0]);
+        }
+        // Unticked tracks count as absent: the same two ticked in different files.
+        let r = multi(3);
+        let mut pick = sep(o.clone());
+        pick.audio = Some(vec![0, 2]);
+        let plan = join(&[piece("a.mp4", 0.0, 4.0), piece("b.mp4", 0.0, 4.0)], &[&p, &r], &pick).unwrap();
+        assert_eq!(plan.summary.audio_tracks, 1, "track 2 is missing from the first file");
+        // MP3 can't hold two.
+        let plan = join(&ps, &[&p, &p], &sep(opts(0.0, 0.0, Goal::Size { mb: 1.0 }, Format::Mp3))).unwrap();
+        assert_eq!(plan.summary.audio_tracks, 1);
+        // One track ticked in a join is as before.
+        let mut one = sep(o.clone());
+        one.audio = Some(vec![1]);
+        let mixed = ExportOptions { audio_mode: AudioMode::Mix, ..one.clone() };
+        assert_eq!(jargv(&join(&ps, &[&p, &p], &one).unwrap()), jargv(&join(&ps, &[&p, &p], &mixed).unwrap()));
     }
 }
