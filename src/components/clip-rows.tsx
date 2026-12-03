@@ -162,7 +162,6 @@ export function ClipRow({
         ev.preventDefault();
         onMenu(e, { x: ev.clientX, y: ev.clientY, align: "start" });
       }}
-      title={e.path}
     >
       {selected && <span className="absolute inset-y-0 left-0 w-0.5 bg-accent" />}
       <div className="relative h-9 w-16 shrink-0 overflow-hidden rounded-sm bg-raised">

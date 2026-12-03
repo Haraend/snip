@@ -298,7 +298,8 @@ export function ExportBar({
       clearNotes();
       try {
         const o = filesOptions(prefs, caps, gpu);
-        await api.startFiles(paths, o, jobSummary(null, o, paths.length));
+        // One job per file, so each can be cancelled, moved and retried on its own.
+        for (const p of paths) await api.startFiles([p], o, jobSummary(null, o));
       } catch (e) {
         setFailure(errorText(e));
       }
