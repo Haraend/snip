@@ -28,7 +28,7 @@ export function SettingsPage({
   const save = (patch: Partial<Settings>) => onSave({ ...s, ...patch }).catch((e) => toast.error(errorText(e)));
   const dl = useFfmpegDownload(async () => {
     await onRecheck();
-    toast.success("ffmpeg is ready");
+    toast.success("ffmpeg installed");
   });
   const hw = [...new Set((tools?.hardware ?? []).map((e) => HW_NAMES[e.split("_").pop() ?? ""] ?? e))];
 
@@ -59,7 +59,7 @@ export function SettingsPage({
                   <FolderOpen />
                 </Button>
               </SettingRow>
-              <SettingRow title="Copy the file to the clipboard when an export finishes" description="Then paste it straight into Discord with Ctrl+V.">
+              <SettingRow title="Copy file to clipboard after export">
                 <Switch checked={s.copyOnFinish} onCheckedChange={(v) => void save({ copyOnFinish: v })} />
               </SettingRow>
             </Card>
@@ -67,14 +67,7 @@ export function SettingsPage({
 
           <Section title="Encoding">
             <Card>
-              <SettingRow
-                title="Use the GPU when it can"
-                description={
-                  hw.length
-                    ? `Working: ${hw.join(", ")}. H.264 and H.265 exports use it; Snip switches to the CPU if it fails.`
-                    : "No working GPU encoder was found, so exports use the CPU."
-                }
-              >
+              <SettingRow title="GPU encoding" description={hw.length ? hw.join(", ") : "None detected"}>
                 <Switch checked={s.gpu && hw.length > 0} disabled={hw.length === 0} onCheckedChange={(v) => void save({ gpu: v })} />
               </SettingRow>
             </Card>
@@ -85,8 +78,8 @@ export function SettingsPage({
               <SettingRow
                 title={
                   <span className="flex items-center gap-2">
-                    {tools?.ok ? `Version ${tools.version}` : "Not found"}
-                    {tools?.source && <Badge>{{ custom: "Chosen by you", managed: "Downloaded by Snip", system: "Installed on this computer" }[tools.source]}</Badge>}
+                    {tools?.ok ? `ffmpeg ${tools.version}` : "ffmpeg not found"}
+                    {tools?.source && <Badge>{{ custom: "Custom", managed: "Downloaded", system: "System" }[tools.source]}</Badge>}
                   </span>
                 }
                 description={<span className="break-all" data-selectable>{tools?.ffmpeg ?? tools?.error ?? ""}</span>}
@@ -107,27 +100,23 @@ export function SettingsPage({
                   <FolderSearch />
                   Locate…
                 </Button>
+                {tools?.canDownload && !dl.busy && (
+                  <Button size="sm" onClick={() => void dl.start()}>
+                    <Download />
+                    Download
+                  </Button>
+                )}
               </SettingRow>
-              {tools?.canDownload && (
-                <SettingRow
-                  title={tools.source === "managed" ? "Update ffmpeg" : "Download ffmpeg for Snip"}
-                  description={`Latest release from ${tools.downloadSource}, kept in Snip's own folder.`}
-                >
-                  {dl.busy ? (
-                    <DownloadProgress progress={dl.progress} onCancel={dl.cancel} />
-                  ) : (
-                    <Button size="sm" onClick={() => void dl.start()}>
-                      <Download />
-                      Download
-                    </Button>
-                  )}
-                </SettingRow>
+              {dl.busy && (
+                <div className="flex justify-end py-2">
+                  <DownloadProgress progress={dl.progress} onCancel={dl.cancel} />
+                </div>
               )}
               {dl.error && <div className="py-2 text-xs text-danger" data-selectable>{dl.error}</div>}
             </Card>
           </Section>
 
-          <Section title="Other">
+          <Section title="About">
             <Card>
               <SettingRow title="Keyboard shortcuts">
                 <Button size="sm" onClick={onShortcuts}>
@@ -135,9 +124,7 @@ export function SettingsPage({
                   Show
                 </Button>
               </SettingRow>
-              <SettingRow title="Version" description="Snip, part of tinytools">
-                <span className="text-xs text-fg-muted tabular">{info.version}</span>
-              </SettingRow>
+              <SettingRow title={`Version ${info.version}`} />
             </Card>
           </Section>
         </div>

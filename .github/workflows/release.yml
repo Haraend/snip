@@ -22,6 +22,7 @@ jobs:
           - os: macos-latest
             args: "--target aarch64-apple-darwin"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Linux dependencies
@@ -51,3 +52,12 @@ jobs:
           releaseName: ${{ github.ref_name }}
           releaseDraft: true
           args: ${{ matrix.args }}
+      - name: Portable exe
+        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          cp src-tauri/target/release/snip.exe "Snip_${version}_x64-portable.exe"
+          gh release upload "$GITHUB_REF_NAME" "Snip_${version}_x64-portable.exe" --clobber

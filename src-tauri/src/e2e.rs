@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use tokio::sync::watch;
 
 use crate::export::{self, ExportProgress, Outcome};
-use crate::plan::{AudioSel, Caps, ExportOptions, Format, Goal, Level, Pick};
+use crate::plan::{Caps, ExportOptions, Format, Goal, Level, Pick};
 use crate::probe::{self, Probe};
 use crate::proc::{self, RunError};
 use crate::tools::{self, Tools};
@@ -17,6 +17,8 @@ struct Fixture {
     clip: PathBuf,
     /// OBS-style: H.264 + two audio tracks in MKV.
     two: PathBuf,
+    /// Three audio tracks: sine 440 Hz, 1000 Hz, 2000 Hz.
+    three: PathBuf,
     /// HEVC in MKV.
     hevc: PathBuf,
     /// Red for 2 s then blue for 2 s, starting at timestamp ~3 s.
@@ -42,6 +44,7 @@ fn fixture(t: &Tools) -> &'static Fixture {
         let f = Fixture {
             clip: dir.join("game clip ü.mp4"),
             two: dir.join("obs two tracks.mkv"),
+            three: dir.join("three tracks.mkv"),
             hevc: dir.join("hevc.mkv"),
             offset: dir.join("offset.mp4"),
             dir,
@@ -53,6 +56,10 @@ fn fixture(t: &Tools) -> &'static Fixture {
             "-t", "6", "-map", "0", "-map", "1", "-map", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
             "-metadata:s:a:0", "title=Game", "-metadata:s:a:1", "title=Mic",
         ], &f.two);
+        ff(&t.ffmpeg, &[
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=16000",
+            "-f", "lavfi", "-i", "sine=frequency=2000:sample_rate=16000", "-t", "4", "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        ], &f.three);
         ff(&t.ffmpeg, &["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "3", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error"], &f.hevc);
         ff(&t.ffmpeg, &[
             "-f", "lavfi", "-i", "color=red:size=320x240:rate=30:duration=2", "-f", "lavfi", "-i", "color=blue:size=320x240:rate=30:duration=2",
@@ -189,13 +196,94 @@ async fn two_audio_tracks_mix_pick_and_copy() {
     assert_eq!(p.audio.len(), 1);
     assert!((p.duration - 3.0).abs() < 0.1);
     let mut o = opts(1.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
-    o.audio = AudioSel::Track { index: 1 };
+    o.audio = Some(vec![1]);
     let (_, p, _) = export(&t, &caps, &f.two, o, "track").await.unwrap();
     assert_eq!(p.audio.len(), 1);
     // Copy with mixing: video copied, mixed audio encoded, container MP4.
     let (out, p, _) = export(&t, &caps, &f.two, opts(0.0, 6.0, Goal::Copy, Format::Mp4H264), "copymix").await.unwrap();
     assert_eq!(out.output.extension().unwrap(), "mp4");
     assert_eq!((p.video.unwrap().codec.as_str(), p.audio.len(), p.audio[0].codec.as_str()), ("h264", 1, "aac"));
+}
+
+/// Power of each of `freqs` in the first audio track of `file` (Goertzel on 16 kHz mono PCM).
+fn tone_power(ffmpeg: &Path, file: &Path, freqs: &[f64]) -> Vec<f64> {
+    let out = std::process::Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(file)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    let x: Vec<f64> = out.stdout.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c) as f64 / 32768.0).collect();
+    assert!(x.len() > 16000, "no audio decoded");
+    freqs
+        .iter()
+        .map(|f| {
+            let w = 2.0 * std::f64::consts::PI * f / 16000.0;
+            let (mut re, mut im) = (0.0, 0.0);
+            for (n, v) in x.iter().enumerate() {
+                re += v * (w * n as f64).cos();
+                im += v * (w * n as f64).sin();
+            }
+            (re * re + im * im) / (x.len() as f64).powi(2)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn ticked_tracks_are_mixed_and_the_rest_left_out() {
+    let Some((t, caps, f)) = setup().await else { return };
+    let probe = probe::probe(&t.ffprobe, &f.three).await.unwrap();
+    assert_eq!(probe.audio.len(), 3);
+    let freqs = [440.0, 1000.0, 2000.0];
+    // Tracks 1 and 3 mixed: 440 Hz and 2000 Hz present, 1000 Hz absent.
+    let mut o = opts(0.0, 4.0, Goal::Size { mb: 1.0 }, Format::Mp4H264);
+    o.audio = Some(vec![0, 2]);
+    let (out, p, _) = export(&t, &caps, &f.three, o, "tracks13").await.unwrap();
+    assert_eq!(p.audio.len(), 1);
+    let pw = tone_power(&t.ffmpeg, &out.output, &freqs);
+    assert!(pw[0] > 0.001 && pw[2] > 0.001 && pw[1] < pw[0] * 0.01, "{pw:?}");
+    // Track 2 alone is copied (quality goal) and is the only tone.
+    let mut o = opts(0.0, 4.0, Goal::Quality { level: Level::Medium }, Format::Mp4H264);
+    o.audio = Some(vec![1]);
+    let (out, _, _) = export(&t, &caps, &f.three, o, "track2").await.unwrap();
+    let pw = tone_power(&t.ffmpeg, &out.output, &freqs);
+    assert!(pw[1] > 0.001 && pw[0] < pw[1] * 0.01 && pw[2] < pw[1] * 0.01, "{pw:?}");
+    // No ticks: no audio stream.
+    let mut o = opts(0.0, 4.0, Goal::Quality { level: Level::Low }, Format::Mp4H264);
+    o.audio = Some(vec![]);
+    let (_, p, _) = export(&t, &caps, &f.three, o, "noaudio").await.unwrap();
+    assert!(p.audio.is_empty());
+}
+
+#[tokio::test]
+async fn new_options_run_for_real() {
+    let Some((t, caps, f)) = setup().await else { return };
+    // Custom size, fps, rotate, MKV, Opus mono with gain and loudness normalisation, one pass.
+    let mut o = opts(1.0, 3.0, Goal::Crf { value: 28 }, Format::Mp4H264);
+    o.width = Some(320);
+    o.fps = Pick::Value(15);
+    o.rotate = 90;
+    o.container = Some(crate::plan::Container::Mkv);
+    o.audio_codec = crate::plan::AudioCodec::Opus;
+    o.channels = crate::plan::Channels::Mono;
+    o.gain_db = -6.0;
+    o.normalize = true;
+    o.speed = crate::plan::Speed::Fastest;
+    let (out, p, _) = export(&t, &caps, &f.clip, o, "newopts").await.unwrap();
+    assert_eq!(out.output.extension().unwrap(), "mkv");
+    let v = p.video.unwrap();
+    // 1280x720 rotated is 720x1280; width 320 keeps the aspect.
+    assert_eq!((v.width, v.height, v.fps.round() as u32), (320, 568, 15));
+    assert_eq!((p.audio[0].codec.as_str(), p.audio[0].channels), ("opus", 1));
+    // Average bitrate, one pass and two passes.
+    for passes in [1, 2] {
+        let mut o = opts(0.0, 4.0, Goal::Bitrate { kbps: 800 }, Format::Mp4H264);
+        o.passes = passes;
+        o.audio = Some(vec![]);
+        let (out, _, _) = export(&t, &caps, &f.clip, o, &format!("br{passes}")).await.unwrap();
+        let kbps = out.size as f64 * 8.0 / 4.0 / 1000.0;
+        assert!((500.0..1100.0).contains(&kbps), "passes {passes}: {kbps} kbps");
+    }
 }
 
 /// Register `input` for live streaming; returns the server and the `/token/live/id` path.

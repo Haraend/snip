@@ -53,6 +53,23 @@ export function DropdownMenuCheckboxItem({
   );
 }
 
+/** A checkbox row with a visible box on the left. Pair with `onSelect={(e) => e.preventDefault()}` to keep the menu open while ticking. */
+export function DropdownMenuTickItem({ className, children, checked, ...props }: React.ComponentProps<typeof D.CheckboxItem>) {
+  return (
+    <D.CheckboxItem checked={checked} className={cn(item, "min-h-7", className)} {...props}>
+      <span
+        className={cn(
+          "flex size-4 shrink-0 items-center justify-center rounded-sm border",
+          checked ? "border-accent bg-accent" : "border-line-strong bg-raised",
+        )}
+      >
+        {checked && <Check className="size-3 text-accent-fg!" strokeWidth={3} />}
+      </span>
+      {children}
+    </D.CheckboxItem>
+  );
+}
+
 export function DropdownMenuLabel({ className, ...props }: React.ComponentProps<typeof D.Label>) {
   return <D.Label className={cn("px-2 py-1 text-2xs font-medium text-fg-faint", className)} {...props} />;
 }

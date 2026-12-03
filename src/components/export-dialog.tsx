@@ -1,0 +1,537 @@
+import { open as pickFolder } from "@tauri-apps/plugin-dialog";
+import { Copy, FolderOpen, Link2, Trash2, Unlink2 } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import { toast } from "sonner";
+import { AudioTracksMenu } from "@/components/audio-tracks";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
+import { Segmented, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api, type AudioCodec, type Channels, type Container, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
+import {
+  BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, sameSettings, settingsOf, summaryText,
+} from "@/lib/export-prefs";
+
+const HW_NAMES: Record<string, string> = { nvenc: "NVIDIA", amf: "AMD", qsv: "Intel Quick Sync", videotoolbox: "VideoToolbox" };
+const SOFTWARE: Record<string, string> = { "mp4-h264": "libx264", "mp4-h265": "libx265", "mp4-av1": "libsvtav1", "webm-vp9": "libvpx-vp9" };
+const RESOLUTIONS = ["1440", "1080", "720", "480", "360"];
+const FRAME_RATES = ["60", "30", "24", "15"];
+const AUDIO_KBPS = [64, 96, 128, 160, 192, 256, 320];
+const LEVEL_CRF = { high: 20, medium: 23, low: 28 };
+
+function Row({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="flex items-start gap-4 py-2">
+      <div className="flex h-7 w-32 shrink-0 items-center text-xs text-fg-muted">{label}</div>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        {children}
+        {hint && <div className="truncate text-2xs text-fg-faint">{hint}</div>}
+      </div>
+    </div>
+  );
+}
+
+function NumberInput({ value, onChange, placeholder, className, ...rest }: { value: number | null; onChange: (v: number | null) => void; placeholder?: string; className?: string } & Omit<React.ComponentProps<"input">, "value" | "onChange">) {
+  return (
+    <Input
+      className={`tabular ${className ?? ""}`}
+      inputMode="numeric"
+      placeholder={placeholder}
+      value={value ?? ""}
+      onChange={(e) => {
+        const n = Number.parseInt(e.target.value.replace(/\D/g, ""), 10);
+        onChange(Number.isFinite(n) && n > 0 ? n : null);
+      }}
+      {...rest}
+    />
+  );
+}
+
+export function ExportDialog({
+  open,
+  onOpenChange,
+  prefs,
+  onPrefs,
+  probe,
+  tools,
+  preview,
+  tracks,
+  onTracks,
+  name,
+  onName,
+  ext,
+  exportDir,
+  outputDir,
+  onExportDir,
+}: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  prefs: ExportPrefs;
+  onPrefs: (p: ExportPrefs) => void;
+  probe: Probe | null;
+  tools: ToolsStatus | null;
+  preview: PlanPreview | null;
+  tracks: number[];
+  onTracks: (t: number[]) => void;
+  name: string;
+  onName: (n: string) => void;
+  ext: string;
+  exportDir: string;
+  outputDir: string | null;
+  onExportDir: (dir: string | null) => void;
+}) {
+  const [locked, setLocked] = useState(true);
+  const [presetName, setPresetName] = useState("");
+  const set = (patch: Partial<ExportPrefs>) => onPrefs({ ...prefs, ...patch });
+  const s = preview?.summary;
+  const g = prefs.goal;
+  const copy = g.kind === "copy";
+  const gif = prefs.format === "gif";
+  const audioFormat = isAudioFormat(prefs.format);
+  const fmt = FORMATS.find((f) => f.value === prefs.format);
+  const unavailable = new Map((tools?.formats ?? []).map((f) => [f.format, f.unavailable]));
+  const video = probe?.video ?? null;
+  const audioTracks = probe?.audio ?? [];
+  const framed = framedSize(probe, prefs);
+  const noPicture = copy || audioFormat;
+  const noVideoCodec = noPicture || gif;
+  const mode = g.kind === "size" ? "size" : g.kind === "bitrate" ? "bitrate" : g.kind === "copy" ? "copy" : "quality";
+  const crf = g.kind === "crf" ? g.value : g.kind === "quality" ? LEVEL_CRF[g.level] : 23;
+  const cpu = (s?.encoder ?? "CPU") === "CPU";
+  const passReason = copy
+    ? "Stream copy"
+    : !fmt?.codec
+      ? `${fmt?.label ?? "This format"} has no video encoder`
+      : fmt.codec === "av1"
+        ? "AV1 encodes in one pass"
+        : mode === "quality"
+          ? "Constant quality is one pass"
+          : !cpu
+            ? "GPU encoders are one pass"
+            : null;
+
+  const setMode = (m: string) => {
+    if (m === "size") set({ goal: { kind: "size", mb: 10 } });
+    else if (m === "quality") set({ goal: { kind: "crf", value: crf } });
+    else if (m === "bitrate") set({ goal: { kind: "bitrate", kbps: s?.videoKbps ?? 2500 } });
+    else set({ goal: { kind: "copy" } });
+  };
+
+  const hwPrefix = fmt?.codec === "h264" ? "h264_" : fmt?.codec === "h265" ? "hevc_" : null;
+  const hw = hwPrefix ? (tools?.hardware ?? []).filter((e) => e.startsWith(hwPrefix)) : [];
+  const hwLabel = (e: string) => HW_NAMES[e.split("_").pop() ?? ""] ?? e;
+
+  const setWidth = (w: number | null) => {
+    if (w == null) return set({ width: null, height: locked ? null : prefs.height, resolution: "auto" });
+    set({ width: w, height: locked && framed ? even((w * framed.h) / framed.w) : prefs.height });
+  };
+  const setHeight = (h: number | null) => {
+    if (h == null) return set({ height: null, width: locked ? null : prefs.width, resolution: "auto" });
+    set({ height: h, width: locked && framed ? even((h * framed.w) / framed.h) : prefs.width });
+  };
+  const customSize = prefs.width != null || prefs.height != null;
+  const srcShort = framed ? Math.min(framed.w, framed.h) : 0;
+  const srcFps = video ? Math.round(video.fps) : 0;
+  const customFps = !["auto", "source", ...FRAME_RATES].includes(prefs.fps);
+
+  const containers = containersFor(prefs.format);
+  const defaultContainer = containers[0];
+  const container: Container | null = prefs.container ?? defaultContainer ?? null;
+  const audioOff = tracks.length === 0 || gif;
+  const filtered = tracks.length > 1 || prefs.gainDb !== 0 || prefs.normalize || prefs.channels !== "auto";
+
+  const all = [...BUILTIN_PRESETS, ...prefs.presets];
+  const savePreset = () => {
+    const n = presetName.trim();
+    if (!n) return;
+    const next = { name: n, settings: settingsOf(prefs) };
+    set({ presets: [...prefs.presets.filter((p) => p.name !== n), next] });
+    setPresetName("");
+  };
+
+  const cropOf = prefs.crop ?? { left: 0, top: 0, right: 0, bottom: 0 };
+  const setCrop = (k: "left" | "top" | "right" | "bottom", v: number | null) => {
+    const next = { ...cropOf, [k]: v ?? 0 };
+    set({ crop: next.left + next.top + next.right + next.bottom === 0 ? null : next });
+  };
+
+  const copyCommand = () => {
+    if (!preview?.command) return;
+    navigator.clipboard
+      .writeText(preview.command)
+      .then(() => toast.success("Copied to clipboard"))
+      .catch((e) => toast.error(errorText(e)));
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="h-140 max-w-xl" aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>Export settings</DialogTitle>
+        </DialogHeader>
+        <Tabs defaultValue="video" className="flex min-h-0 flex-1 flex-col px-4 pt-2">
+          <TabsList>
+            <TabsTrigger value="video">Video</TabsTrigger>
+            <TabsTrigger value="audio">Audio</TabsTrigger>
+            <TabsTrigger value="output">Output</TabsTrigger>
+            <TabsTrigger value="presets">Presets</TabsTrigger>
+          </TabsList>
+          <DialogBody className="py-2 pr-3 pl-0">
+            <TabsContent value="video" className="flex flex-col divide-y divide-line outline-none">
+              <Row label="Codec">
+                <Select value={prefs.format} onValueChange={(v) => set({ format: v as Format, container: null })}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FORMATS.map((f) => (
+                      <SelectItem key={f.value} value={f.value} disabled={!!unavailable.get(f.value)} description={unavailable.get(f.value) ? NOT_IN_BUILD : undefined}>
+                        {f.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Row>
+              <Row label="Encoder" hint={noVideoCodec ? undefined : hw.length === 0 ? "No GPU encoder for this codec" : s ? `Using ${s.encoder}` : undefined}>
+                <Select value={prefs.encoder} onValueChange={(v) => set({ encoder: v })} disabled={noVideoCodec}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    {hw.map((e) => (
+                      <SelectItem key={e} value={e}>
+                        {hwLabel(e)} · {e}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value="cpu">CPU · {SOFTWARE[prefs.format] ?? "software"}</SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+              <Row label="Rate control">
+                <Segmented
+                  value={mode}
+                  onValueChange={setMode}
+                  options={[
+                    { value: "size", label: "Target size" },
+                    { value: "quality", label: "Quality", disabled: audioFormat },
+                    { value: "bitrate", label: "Bitrate" },
+                    { value: "copy", label: "Stream copy" },
+                  ]}
+                />
+                {mode === "size" && g.kind === "size" && (
+                  <div className="flex items-center gap-2">
+                    <Input
+                      className="w-24 tabular"
+                      inputMode="decimal"
+                      aria-label="Size in MB"
+                      defaultValue={g.mb}
+                      key={g.mb}
+                      onChange={(e) => {
+                        const mb = Number.parseFloat(e.target.value);
+                        if (mb > 0) set({ goal: { kind: "size", mb } });
+                      }}
+                    />
+                    <span className="text-xs text-fg-muted">MB</span>
+                  </div>
+                )}
+                {mode === "quality" && (
+                  <div className="flex h-7 items-center gap-3">
+                    <Slider min={10} max={45} step={1} value={[crf]} onValueChange={([v]) => set({ goal: { kind: "crf", value: v } })} />
+                    <span className="w-16 shrink-0 text-right text-xs text-fg tabular">CRF {crf}</span>
+                  </div>
+                )}
+                {mode === "bitrate" && g.kind === "bitrate" && (
+                  <div className="flex items-center gap-2">
+                    <NumberInput className="w-24" aria-label="Bitrate in kbps" value={g.kbps} onChange={(v) => set({ goal: { kind: "bitrate", kbps: v ?? 1 } })} />
+                    <span className="text-xs text-fg-muted">kbps</span>
+                  </div>
+                )}
+              </Row>
+              <Row label="Speed">
+                <Segmented
+                  value={prefs.speed}
+                  onValueChange={(v) => set({ speed: v })}
+                  className={noVideoCodec ? "pointer-events-none opacity-50" : undefined}
+                  options={[
+                    { value: "fastest", label: "Fastest" },
+                    { value: "balanced", label: "Balanced" },
+                    { value: "smallest", label: "Smallest" },
+                  ]}
+                />
+              </Row>
+              <Row label="Passes" hint={passReason}>
+                <Segmented
+                  value={passReason ? "1" : String(prefs.passes)}
+                  onValueChange={(v) => set({ passes: v === "2" ? 2 : 1 })}
+                  className={passReason ? "pointer-events-none opacity-50" : undefined}
+                  options={[
+                    { value: "1", label: "1 pass" },
+                    { value: "2", label: "2 passes" },
+                  ]}
+                />
+              </Row>
+              <Row label="Resolution" hint={framed ? `Source ${framed.w}×${framed.h}` : undefined}>
+                <div className="flex items-center gap-2">
+                <Select
+                  value={customSize ? "custom" : prefs.resolution}
+                  onValueChange={(v) => set({ resolution: v, width: null, height: null })}
+                  disabled={noPicture}
+                >
+                  <SelectTrigger className="w-32 shrink-0">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="source">Source</SelectItem>
+                    {RESOLUTIONS.map((r) => (
+                      <SelectItem key={r} value={r} disabled={srcShort > 0 && Number(r) > srcShort}>
+                        {r}p
+                      </SelectItem>
+                    ))}
+                    {customSize && <SelectItem value="custom">Custom</SelectItem>}
+                  </SelectContent>
+                </Select>
+                  <NumberInput className="w-20 shrink-0" aria-label="Width" placeholder="Width" disabled={noPicture} value={prefs.width} onChange={setWidth} onBlur={() => prefs.width && set({ width: even(prefs.width) })} />
+                  <span className="text-xs text-fg-faint">×</span>
+                  <NumberInput className="w-20 shrink-0" aria-label="Height" placeholder="Height" disabled={noPicture || gif} value={prefs.height} onChange={setHeight} onBlur={() => prefs.height && set({ height: even(prefs.height) })} />
+                  <Button variant="ghost" size="icon" aria-label={locked ? "Unlock aspect ratio" : "Lock aspect ratio"} aria-pressed={locked} disabled={noPicture || gif} onClick={() => setLocked(!locked)}>
+                    {locked ? <Link2 /> : <Unlink2 />}
+                  </Button>
+                </div>
+              </Row>
+              <Row label="Frame rate" hint={video ? `Source ${Math.round(video.fps * 100) / 100} fps` : undefined}>
+                <div className="flex items-center gap-2">
+                <Select value={customFps ? "custom" : prefs.fps} onValueChange={(v) => set({ fps: v })} disabled={noPicture}>
+                  <SelectTrigger className="w-32 shrink-0">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    <SelectItem value="source">Source</SelectItem>
+                    {FRAME_RATES.map((f) => (
+                      <SelectItem key={f} value={f} disabled={srcFps > 0 && Number(f) > srcFps}>
+                        {f} fps
+                      </SelectItem>
+                    ))}
+                    {customFps && <SelectItem value="custom">{prefs.fps} fps</SelectItem>}
+                  </SelectContent>
+                </Select>
+                  <NumberInput
+                    className="w-20 shrink-0"
+                    aria-label="Custom frame rate"
+                    placeholder="Custom"
+                    disabled={noPicture}
+                    value={customFps ? Number(prefs.fps) : null}
+                    onChange={(v) => set({ fps: v == null ? "auto" : String(srcFps > 0 ? Math.min(v, srcFps) : v) })}
+                  />
+                  <span className="text-xs text-fg-muted">fps</span>
+                </div>
+              </Row>
+              <Row label="Rotate">
+                <Segmented
+                  value={String(prefs.rotate)}
+                  onValueChange={(v) => set({ rotate: Number(v) as 0 })}
+                  className={noVideoCodec ? "pointer-events-none opacity-50" : undefined}
+                  options={["0", "90", "180", "270"].map((r) => ({ value: r, label: `${r}°` }))}
+                />
+              </Row>
+              <Row label="Flip">
+                <div className="flex h-7 items-center gap-4 text-xs text-fg">
+                  <label className="flex items-center gap-2">
+                    <Checkbox checked={prefs.flipH} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipH: v === true })} />
+                    Horizontal
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <Checkbox checked={prefs.flipV} disabled={noVideoCodec} onCheckedChange={(v) => set({ flipV: v === true })} />
+                    Vertical
+                  </label>
+                </div>
+              </Row>
+              <Row label="Crop" hint={prefs.crop && framed ? `Result ${framed.w}×${framed.h}` : "Pixels from each edge"}>
+                <div className="flex items-center gap-2">
+                  {(["left", "top", "right", "bottom"] as const).map((k) => (
+                    <NumberInput key={k} className="w-16" aria-label={`Crop ${k}`} placeholder={k[0].toUpperCase() + k.slice(1)} disabled={noVideoCodec} value={prefs.crop?.[k] || null} onChange={(v) => setCrop(k, v)} />
+                  ))}
+                </div>
+              </Row>
+            </TabsContent>
+
+            <TabsContent value="audio" className="flex flex-col divide-y divide-line outline-none">
+              <Row label="Tracks" hint={audioTracks.length === 0 ? "No audio in this file" : gif ? "GIF has no audio" : undefined}>
+                <AudioTracksMenu tracks={audioTracks} value={tracks} onChange={onTracks} disabled={gif} />
+              </Row>
+              <Row label="Codec" hint={copy ? "Stream copy" : undefined}>
+                <Select value={prefs.audioCodec} onValueChange={(v) => set({ audioCodec: v as AudioCodec })} disabled={audioOff || copy || prefs.format === "mp3" || prefs.format === "m4a"}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    {(["aac", "opus", "mp3"] as const).map((c) => (
+                      <SelectItem key={c} value={c} disabled={!!container && !containerTakes(container, c)} description={container && !containerTakes(container, c) ? `not in ${CONTAINER_LABEL[container]}` : undefined}>
+                        {{ aac: "AAC", opus: "Opus", mp3: "MP3" }[c]}
+                      </SelectItem>
+                    ))}
+                    <SelectItem value="copy" disabled={filtered} description={filtered ? "one track, no processing" : undefined}>
+                      Copy
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </Row>
+              <Row label="Bitrate">
+                <Select
+                  value={prefs.audioKbps ? String(prefs.audioKbps) : "auto"}
+                  onValueChange={(v) => set({ audioKbps: v === "auto" ? null : Number(v) })}
+                  disabled={audioOff || copy || prefs.audioCodec === "copy"}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">Auto</SelectItem>
+                    {AUDIO_KBPS.map((k) => (
+                      <SelectItem key={k} value={String(k)}>
+                        {k} kbps
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Row>
+              <Row label="Channels">
+                <Segmented
+                  value={prefs.channels}
+                  onValueChange={(v: Channels) => set({ channels: v })}
+                  className={audioOff || prefs.audioCodec === "copy" ? "pointer-events-none opacity-50" : undefined}
+                  options={[
+                    { value: "auto", label: "Auto" },
+                    { value: "stereo", label: "Stereo" },
+                    { value: "mono", label: "Mono" },
+                  ]}
+                />
+              </Row>
+              <Row label="Gain" hint={prefs.audioCodec === "copy" ? "Not with Copy" : undefined}>
+                <div className="flex h-7 items-center gap-3">
+                  <Slider min={-20} max={20} step={0.5} value={[prefs.gainDb]} disabled={audioOff || prefs.audioCodec === "copy"} onValueChange={([v]) => set({ gainDb: v })} />
+                  <span className="w-16 shrink-0 text-right text-xs text-fg tabular">{prefs.gainDb > 0 ? "+" : ""}{prefs.gainDb} dB</span>
+                </div>
+              </Row>
+              <Row label="Normalise loudness" hint="−16 LUFS">
+                <Switch checked={prefs.normalize} disabled={audioOff || prefs.audioCodec === "copy"} onCheckedChange={(v) => set({ normalize: v })} />
+              </Row>
+            </TabsContent>
+
+            <TabsContent value="output" className="flex flex-col divide-y divide-line outline-none">
+              <Row label="Container" hint={copy ? "Same as source" : audioFormat || gif ? "Set by the codec" : undefined}>
+                <Select
+                  value={container ?? "none"}
+                  onValueChange={(v) => set({ container: v === defaultContainer ? null : (v as Container) })}
+                  disabled={copy || containers.length === 0}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {containers.map((c) => {
+                      const bad = (prefs.audioCodec === "aac" || prefs.audioCodec === "mp3") && !containerTakes(c, prefs.audioCodec) ? prefs.audioCodec.toUpperCase() : prefs.audioCodec === "opus" && !containerTakes(c, "opus") ? "Opus" : null;
+                      return (
+                        <SelectItem key={c} value={c} disabled={!!bad} description={bad ? `not with ${bad} audio` : undefined}>
+                          {CONTAINER_LABEL[c]}
+                        </SelectItem>
+                      );
+                    })}
+                    {containers.length === 0 && <SelectItem value="none">{ext ? ext.toUpperCase() : "None"}</SelectItem>}
+                  </SelectContent>
+                </Select>
+              </Row>
+              <Row label="File name">
+                <div className="flex">
+                  <Input className="rounded-r-none" aria-label="File name" value={name} onChange={(e) => onName(e.target.value)} />
+                  <span className="flex h-7 items-center rounded-r-md border border-l-0 border-line-strong bg-app px-2 text-xs text-fg-muted">.{ext || "…"}</span>
+                </div>
+              </Row>
+              <Row label="Export folder">
+                <div className="flex items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate text-xs text-fg tabular" title={exportDir} data-selectable>
+                    {exportDir}
+                  </span>
+                  {outputDir && (
+                    <Button size="sm" variant="ghost" onClick={() => onExportDir(null)}>
+                      Default
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    onClick={async () => {
+                      const dir = await pickFolder({ directory: true, title: "Export folder" });
+                      if (typeof dir === "string") onExportDir(dir);
+                    }}
+                  >
+                    Change…
+                  </Button>
+                  <Button variant="ghost" size="icon-sm" aria-label="Open export folder" onClick={() => void api.ensureDir(exportDir).then(() => api.openPath(exportDir)).catch((e) => toast.error(errorText(e)))}>
+                    <FolderOpen />
+                  </Button>
+                </div>
+              </Row>
+            </TabsContent>
+
+            <TabsContent value="presets" className="flex flex-col outline-none">
+              <div className="flex flex-col divide-y divide-line">
+                {all.map((p, i) => {
+                  const builtin = i < BUILTIN_PRESETS.length;
+                  const active = sameSettings(prefs, p.settings);
+                  return (
+                    <div key={`${builtin}-${p.name}`} className="flex h-8 items-center gap-2">
+                      <span className="min-w-0 flex-1 truncate text-sm text-fg">{p.name}</span>
+                      {active && <span className="text-2xs text-fg-faint">Current</span>}
+                      <Button size="sm" variant="secondary" disabled={active} onClick={() => set({ ...p.settings })}>
+                        Apply
+                      </Button>
+                      {builtin ? (
+                        <span className="size-6" />
+                      ) : (
+                        <Button size="icon-sm" variant="danger-ghost" aria-label={`Delete ${p.name}`} onClick={() => set({ presets: prefs.presets.filter((x) => x.name !== p.name) })}>
+                          <Trash2 />
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="mt-4 flex items-center gap-2">
+                <Input aria-label="Preset name" placeholder="Preset name" value={presetName} onChange={(e) => setPresetName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && savePreset()} />
+                <Button variant="secondary" disabled={!presetName.trim()} onClick={savePreset}>
+                  Save current
+                </Button>
+              </div>
+            </TabsContent>
+          </DialogBody>
+        </Tabs>
+        <DialogFooter className="flex-col items-stretch gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className={`min-w-0 flex-1 truncate text-xs tabular ${preview?.error ? "text-warning" : "text-fg"}`}>
+              {preview?.error ?? summaryText(s, g.kind, copy, gif)}
+            </span>
+            <DialogClose asChild>
+              <Button variant="primary">Done</Button>
+            </DialogClose>
+          </div>
+          <div className="flex items-start gap-2">
+            <code className="line-clamp-2 min-w-0 flex-1 font-mono text-2xs break-all text-fg-muted" data-selectable>
+              {preview?.command ?? ""}
+            </code>
+            <Button variant="ghost" size="icon-sm" aria-label="Copy command" disabled={!preview?.command} onClick={copyCommand}>
+              <Copy />
+            </Button>
+          </div>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+

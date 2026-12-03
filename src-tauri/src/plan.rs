@@ -14,16 +14,11 @@ use crate::probe::Probe;
 pub struct SizePreset {
     /// MB = 10^6 bytes, which is how Discord counts.
     pub mb: f64,
-    pub note: &'static str,
 }
 
-/// Size presets offered in the UI. The only place these live, because Discord changes its upload
-/// limits; the frontend reads this list. The first one is the default goal.
-pub const SIZE_PRESETS: &[SizePreset] = &[
-    SizePreset { mb: 10.0, note: "Discord's upload limit for free accounts" },
-    SizePreset { mb: 50.0, note: "Discord's upload limit with Nitro Basic" },
-    SizePreset { mb: 500.0, note: "Discord's upload limit with Nitro" },
-];
+/// Size presets offered in the UI. The only place these live; the frontend reads this list.
+/// The first one is the default goal.
+pub const SIZE_PRESETS: &[SizePreset] = &[SizePreset { mb: 10.0 }, SizePreset { mb: 50.0 }, SizePreset { mb: 500.0 }];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -41,6 +36,10 @@ pub enum Goal {
     Size { mb: f64 },
     /// Constant quality.
     Quality { level: Level },
+    /// Constant quality with an explicit CRF/CQ number.
+    Crf { value: u32 },
+    /// Average video bitrate.
+    Bitrate { kbps: u32 },
     /// Stream copy; cuts snap to keyframes.
     Copy,
 }
@@ -98,15 +97,71 @@ pub enum Format {
 pub const ALL_FORMATS: [Format; 7] =
     [Format::Mp4H264, Format::Mp4H265, Format::Mp4Av1, Format::WebmVp9, Format::Gif, Format::Mp3, Format::M4a];
 
+/// Speed against size: one preset per encoder. Balanced is the default and the quality baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
-#[serde(tag = "kind", rename_all = "lowercase")]
-pub enum AudioSel {
-    /// All tracks mixed into one (a single track is kept as is).
+#[serde(rename_all = "lowercase")]
+pub enum Speed {
+    Fastest,
     #[default]
-    Mix,
-    Mute,
-    /// One track, 0-based among the audio streams.
-    Track { index: usize },
+    Balanced,
+    Smallest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioCodec {
+    #[default]
+    Auto,
+    Aac,
+    Opus,
+    Mp3,
+    Copy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Channels {
+    #[default]
+    Auto,
+    Mono,
+    Stereo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Container {
+    Mp4,
+    Mkv,
+    Webm,
+    Mov,
+}
+
+impl Container {
+    fn ext(self) -> &'static str {
+        match self {
+            Container::Mp4 => "mp4",
+            Container::Mkv => "mkv",
+            Container::Webm => "webm",
+            Container::Mov => "mov",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Container::Mp4 => "MP4",
+            Container::Mkv => "MKV",
+            Container::Webm => "WebM",
+            Container::Mov => "MOV",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(default)]
+pub struct Crop {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -119,9 +174,30 @@ pub struct ExportOptions {
     pub resolution: Pick,
     pub fps: Pick,
     pub format: Format,
-    pub audio: AudioSel,
-    /// Use a verified hardware encoder when one exists.
+    /// Audio tracks to include (0-based among the audio streams); `None` is all, empty is none.
+    pub audio: Option<Vec<usize>>,
+    /// Use a verified hardware encoder when one exists (the Settings switch).
     pub gpu: bool,
+    pub speed: Speed,
+    /// "auto", "cpu", or an encoder name such as "h264_nvenc".
+    pub encoder: String,
+    /// 2 = two-pass where the encoder supports it (CPU x264, x265, VP9); anything else is one pass.
+    pub passes: u32,
+    /// Custom output size; one side alone keeps the aspect.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// 0, 90, 180 or 270 degrees clockwise.
+    pub rotate: u32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub crop: Option<Crop>,
+    pub audio_codec: AudioCodec,
+    pub audio_kbps: Option<u32>,
+    pub channels: Channels,
+    pub gain_db: f64,
+    pub normalize: bool,
+    /// Overrides the format's container.
+    pub container: Option<Container>,
     /// Internal: GIF size-goal retries step the size down.
     #[serde(skip)]
     pub gif_step: u32,
@@ -136,8 +212,23 @@ impl Default for ExportOptions {
             resolution: Pick::Auto,
             fps: Pick::Auto,
             format: Format::Mp4H264,
-            audio: AudioSel::Mix,
+            audio: None,
             gpu: true,
+            speed: Speed::Balanced,
+            encoder: "auto".into(),
+            passes: 2,
+            width: None,
+            height: None,
+            rotate: 0,
+            flip_h: false,
+            flip_v: false,
+            crop: None,
+            audio_codec: AudioCodec::Auto,
+            audio_kbps: None,
+            channels: Channels::Auto,
+            gain_db: 0.0,
+            normalize: false,
+            container: None,
             gif_step: 0,
         }
     }
@@ -239,14 +330,26 @@ fn is_hw(enc: &str) -> bool {
     encoder_label(enc) != "CPU"
 }
 
-/// Encoder for `codec`: a verified hardware one when allowed, else software.
-fn pick_encoder(codec: Codec, gpu: bool, caps: &Caps) -> Option<String> {
-    if gpu {
+/// Encoder for `codec`: the one asked for if it works, else a verified hardware one when
+/// allowed, else software.
+fn pick_encoder(codec: Codec, choice: &str, gpu: bool, caps: &Caps) -> Option<String> {
+    let software = || caps.has(codec.software()).then(|| codec.software().to_string());
+    match choice {
+        "cpu" => return software(),
+        "" | "auto" => {}
+        name => {
+            if codec.hardware().contains(&name) && caps.hw.iter().any(|x| x == name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    let wants_gpu = gpu || !matches!(choice, "" | "auto");
+    if wants_gpu {
         if let Some(hw) = codec.hardware().iter().find(|h| caps.hw.iter().any(|x| x == *h)) {
             return Some(hw.to_string());
         }
     }
-    caps.has(codec.software()).then(|| codec.software().to_string())
+    software()
 }
 
 /// Why a format can't be used with this ffmpeg build, if it can't.
@@ -265,20 +368,25 @@ pub fn format_unavailable(f: Format, caps: &Caps) -> Option<String> {
         .map(|(e, name)| format!("This ffmpeg build has no {name} encoder ({e})"))
 }
 
-fn encoder_base(enc: &str) -> Vec<String> {
+/// Encoder name plus its preset for `speed` (Balanced is the quality baseline).
+fn encoder_base(enc: &str, speed: Speed, apple_tag: bool) -> Vec<String> {
+    let i = speed as usize;
+    let pick = |t: [&str; 3]| t[i].to_string();
     let mut v = s(&["-c:v", enc]);
-    v.extend(s(match enc {
-        "libx264" => &["-preset", "medium", "-pix_fmt", "yuv420p"],
-        "libx265" => &["-preset", "fast", "-pix_fmt", "yuv420p", "-tag:v", "hvc1"],
-        "libsvtav1" => &["-preset", "8", "-pix_fmt", "yuv420p"],
-        "libvpx-vp9" => &["-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-pix_fmt", "yuv420p"],
-        e if e.ends_with("_nvenc") => &["-preset", "p5", "-pix_fmt", "yuv420p"],
-        e if e.ends_with("_amf") => &["-quality", "balanced", "-pix_fmt", "yuv420p"],
-        e if e.ends_with("_qsv") => &["-preset", "medium", "-pix_fmt", "nv12"],
-        e if e.ends_with("_videotoolbox") => &["-allow_sw", "1", "-pix_fmt", "yuv420p"],
-        _ => &[],
-    }));
-    if enc.starts_with("hevc_") {
+    match enc {
+        "libx264" => v.extend(["-preset".into(), pick(["veryfast", "medium", "slow"]), "-pix_fmt".into(), "yuv420p".into()]),
+        "libx265" => v.extend(["-preset".into(), pick(["veryfast", "fast", "medium"]), "-pix_fmt".into(), "yuv420p".into()]),
+        "libsvtav1" => v.extend(["-preset".into(), pick(["10", "8", "5"]), "-pix_fmt".into(), "yuv420p".into()]),
+        "libvpx-vp9" => v.extend(
+            ["-deadline".into(), "good".into(), "-cpu-used".into(), pick(["5", "4", "2"]), "-row-mt".into(), "1".into(), "-pix_fmt".into(), "yuv420p".into()],
+        ),
+        e if e.ends_with("_nvenc") => v.extend(["-preset".into(), pick(["p3", "p5", "p7"]), "-pix_fmt".into(), "yuv420p".into()]),
+        e if e.ends_with("_amf") => v.extend(["-quality".into(), pick(["speed", "balanced", "quality"]), "-pix_fmt".into(), "yuv420p".into()]),
+        e if e.ends_with("_qsv") => v.extend(["-preset".into(), pick(["veryfast", "medium", "slow"]), "-pix_fmt".into(), "nv12".into()]),
+        e if e.ends_with("_videotoolbox") => v.extend(s(&["-allow_sw", "1", "-pix_fmt", "yuv420p"])),
+        _ => {}
+    }
+    if apple_tag && matches!(enc, "libx265") || apple_tag && enc.starts_with("hevc_") {
         v.extend(s(&["-tag:v", "hvc1"]));
     }
     v
@@ -296,21 +404,32 @@ fn bitrate_args(enc: &str, bps: u64) -> Vec<String> {
     }
 }
 
-/// Constant-quality rate control; None when the encoder has no reliable CQ mode.
-fn quality_args(enc: &str, l: Level) -> Option<Vec<String>> {
-    let i = l as usize;
-    let q = |v: [u32; 3]| v[i].to_string();
+/// The CRF/CQ number behind a quality level, per encoder.
+fn level_crf(enc: &str, l: Level) -> u32 {
+    let t = match enc {
+        "libx264" => [20, 23, 28],
+        "libx265" => [22, 26, 30],
+        "libsvtav1" => [28, 35, 42],
+        "libvpx-vp9" => [28, 33, 38],
+        e if e.ends_with("_nvenc") => [19, 23, 28],
+        _ => [20, 24, 29],
+    };
+    t[l as usize]
+}
+
+/// Constant-quality rate control at CRF/CQ `v` (clamped to the encoder's range); None when the
+/// encoder has no reliable CQ mode.
+fn crf_args(enc: &str, v: u32) -> Option<Vec<String>> {
     Some(match enc {
-        "libx264" => vec!["-crf".into(), q([20, 23, 28])],
-        "libx265" => vec!["-crf".into(), q([22, 26, 30])],
-        "libsvtav1" => vec!["-crf".into(), q([28, 35, 42])],
-        "libvpx-vp9" => vec!["-crf".into(), q([28, 33, 38]), "-b:v".into(), "0".into()],
-        e if e.ends_with("_nvenc") => vec!["-rc".into(), "vbr".into(), "-cq".into(), q([19, 23, 28]), "-b:v".into(), "0".into()],
+        "libx264" | "libx265" => vec!["-crf".into(), v.min(51).to_string()],
+        "libsvtav1" => vec!["-crf".into(), v.min(63).to_string()],
+        "libvpx-vp9" => vec!["-crf".into(), v.min(63).to_string(), "-b:v".into(), "0".into()],
+        e if e.ends_with("_nvenc") => vec!["-rc".into(), "vbr".into(), "-cq".into(), v.min(51).to_string(), "-b:v".into(), "0".into()],
         e if e.ends_with("_amf") => {
-            let n = q([20, 24, 29]);
+            let n = v.min(51).to_string();
             vec!["-rc".into(), "cqp".into(), "-qp_i".into(), n.clone(), "-qp_p".into(), n.clone(), "-qp_b".into(), n]
         }
-        e if e.ends_with("_qsv") => vec!["-global_quality".into(), q([20, 24, 29])],
+        e if e.ends_with("_qsv") => vec!["-global_quality".into(), v.clamp(1, 51).to_string()],
         _ => return None,
     })
 }
@@ -318,7 +437,7 @@ fn quality_args(enc: &str, l: Level) -> Option<Vec<String>> {
 /// Args for a hardware test encode, using the same rate-control flags as a real export.
 pub fn hw_test_args(enc: &str) -> Vec<OsString> {
     let mut a = s(&["-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30", "-t", "0.5"]);
-    a.extend(encoder_base(enc));
+    a.extend(encoder_base(enc, Speed::Balanced, true));
     a.extend(bitrate_args(enc, 1_000_000));
     a.extend(s(&["-f", "null", "-"]));
     a.into_iter().map(OsString::from).collect()
@@ -356,12 +475,12 @@ fn fmt_time(x: f64) -> String {
 }
 
 /// (video bps, audio bps) for `target_bytes` over `length` seconds.
-pub fn split_budget(target_bytes: u64, length: f64, has_audio: bool) -> Result<(f64, u64), String> {
+pub fn split_budget(target_bytes: u64, length: f64, has_audio: bool, audio_kbps: Option<u32>) -> Result<(f64, u64), String> {
     if length <= 0.0 {
         return Err("Select a range first".into());
     }
     let total = target_bytes as f64 * 8.0 * SAFETY / length;
-    let audio = if has_audio { audio_bps_for(total) } else { 0 };
+    let audio = if has_audio { audio_kbps.map(|k| k as u64 * 1000).unwrap_or_else(|| audio_bps_for(total)) } else { 0 };
     let video = total - audio as f64;
     if video < MIN_VIDEO_BPS {
         let need = (MIN_VIDEO_BPS + audio as f64) * length / 8.0 / SAFETY / 1e6;
@@ -494,6 +613,20 @@ impl Plan {
         p
     }
 
+    /// The ffmpeg command(s) as typed in a shell, for display.
+    pub fn command_line(&self, input: &Path, output: &Path) -> String {
+        let quote = |a: &OsString| {
+            let t = a.to_string_lossy();
+            if !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || "-_./:=,+@%".contains(c)) {
+                t.into_owned()
+            } else {
+                format!("\"{}\"", t.replace('"', "\\\""))
+            }
+        };
+        let runs: Vec<String> = self.argv(input, output).iter().map(|a| format!("ffmpeg {}", a.iter().map(quote).collect::<Vec<_>>().join(" "))).collect();
+        runs.join(" && ")
+    }
+
     pub fn passes(&self) -> usize {
         if self.two_pass == TwoPass::No { 1 } else { 2 }
     }
@@ -567,34 +700,151 @@ impl Plan {
     }
 }
 
-/// Audio streams mapped for the selection: (map, filter graph, max channels).
-fn audio_mapping(p: &Probe, sel: AudioSel) -> Result<Option<(String, Option<String>, u32)>, String> {
+/// Audio streams the export includes, sorted and unique.
+fn selected_tracks(p: &Probe, o: &ExportOptions) -> Result<Vec<usize>, String> {
     let n = p.audio.len();
-    match sel {
-        AudioSel::Mute => Ok(None),
-        _ if n == 0 => Ok(None),
-        AudioSel::Track { index } => {
-            let t = p.audio.get(index).ok_or_else(|| format!("Audio track {} does not exist", index + 1))?;
-            Ok(Some((format!("0:a:{index}"), None, t.channels)))
-        }
-        AudioSel::Mix if n == 1 => Ok(Some(("0:a:0".into(), None, p.audio[0].channels))),
-        AudioSel::Mix => {
-            let inputs: String = (0..n).map(|i| format!("[0:a:{i}]")).collect();
-            let g = format!("{inputs}amix=inputs={n}:duration=longest:normalize=0[a]");
-            Ok(Some(("[a]".into(), Some(g), p.audio.iter().map(|a| a.channels).max().unwrap_or(2))))
-        }
+    let Some(list) = &o.audio else { return Ok((0..n).collect()) };
+    let mut v = list.clone();
+    v.sort_unstable();
+    v.dedup();
+    if n == 0 {
+        return Ok(vec![]);
     }
+    if let Some(i) = v.iter().find(|i| **i >= n) {
+        return Err(format!("Audio track {} does not exist", i + 1));
+    }
+    Ok(v)
 }
 
-fn audio_encode(codec: &str, kbps: u32, channels: u32) -> Vec<String> {
+/// The selected audio: what to `-map`, the filter graph that makes it, the widest source layout.
+struct AudioMap {
+    map: String,
+    graph: Option<String>,
+    channels: u32,
+    tracks: Vec<usize>,
+}
+
+fn audio_mapping(p: &Probe, o: &ExportOptions) -> Result<Option<AudioMap>, String> {
+    let tracks = selected_tracks(p, o)?;
+    if tracks.is_empty() {
+        return Ok(None);
+    }
+    let channels = tracks.iter().map(|i| p.audio[*i].channels).max().unwrap_or(2);
+    let mut af: Vec<String> = Vec::new();
+    if o.gain_db.is_finite() && o.gain_db.abs() >= 0.005 {
+        af.push(format!("volume={}dB", fmt_mb(o.gain_db)));
+    }
+    if o.normalize {
+        af.push("loudnorm=I=-16:TP=-1.5:LRA=11".into());
+        af.push("aresample=48000".into());
+    }
+    let (map, graph) = match tracks.len() {
+        1 if af.is_empty() => (format!("0:a:{}", tracks[0]), None),
+        1 => ("[a]".into(), Some(format!("[0:a:{}]{}[a]", tracks[0], af.join(",")))),
+        n => {
+            let inputs: String = tracks.iter().map(|i| format!("[0:a:{i}]")).collect();
+            let mut g = format!("{inputs}amix=inputs={n}:duration=longest:normalize=0");
+            for f in &af {
+                g.push(',');
+                g.push_str(f);
+            }
+            g.push_str("[a]");
+            ("[a]".into(), Some(g))
+        }
+    };
+    Ok(Some(AudioMap { map, graph, channels, tracks }))
+}
+
+fn audio_encode(codec: &str, kbps: u32, src_channels: u32, ch: Channels) -> Vec<String> {
     let mut v = vec!["-c:a".into(), codec.into(), "-b:a".into(), format!("{kbps}k")];
-    if channels > 2 {
-        v.extend(s(&["-ac", "2"]));
+    match ch {
+        Channels::Mono => v.extend(s(&["-ac", "1"])),
+        Channels::Stereo => v.extend(s(&["-ac", "2"])),
+        Channels::Auto if src_channels > 2 => v.extend(s(&["-ac", "2"])),
+        Channels::Auto => {}
     }
     v
 }
 
 const MP3_RATES: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+fn snap_mp3(kbps: u32) -> u32 {
+    MP3_RATES.iter().copied().filter(|r| *r <= kbps).max().unwrap_or(32)
+}
+
+/// Whether an audio stream of `codec` can be copied into `c`.
+fn audio_copy_fits(c: Container, codec: &str) -> bool {
+    match c {
+        Container::Webm => matches!(codec, "opus" | "vorbis"),
+        Container::Mp4 => matches!(codec, "aac" | "mp3" | "opus" | "alac" | "ac3" | "eac3" | "flac"),
+        Container::Mov => matches!(codec, "aac" | "mp3" | "alac" | "ac3" | "eac3" | "pcm_s16le" | "pcm_s24le"),
+        Container::Mkv => true,
+    }
+}
+
+/// Containers a format can be put in, the format's own first.
+pub fn containers_for(f: Format) -> &'static [Container] {
+    match f {
+        Format::Mp4H264 | Format::Mp4H265 => &[Container::Mp4, Container::Mkv, Container::Mov],
+        Format::Mp4Av1 => &[Container::Mp4, Container::Mkv, Container::Webm],
+        Format::WebmVp9 => &[Container::Webm, Container::Mkv, Container::Mp4],
+        _ => &[],
+    }
+}
+
+fn container_for(f: Format, over: Option<Container>) -> Result<Container, String> {
+    let allowed = containers_for(f);
+    let first = *allowed.first().ok_or("This format has no container choice")?;
+    match over {
+        None => Ok(first),
+        Some(c) if allowed.contains(&c) => Ok(c),
+        Some(c) => Err(format!("{} can't go in {}", format_codec(f).map(Codec::label).unwrap_or("This format"), c.label())),
+    }
+}
+
+/// `-c:a` arguments for a video export and the bitrate to show (None when copied).
+fn audio_out(p: &Probe, o: &ExportOptions, am: &AudioMap, c: Container, auto_kbps: u32, size_goal: bool, caps: &Caps) -> Result<(Vec<String>, Option<u32>), String> {
+    let filtered = am.graph.is_some() || o.channels != Channels::Auto;
+    let src = (am.tracks.len() == 1).then(|| &p.audio[am.tracks[0]]);
+    let copy = match o.audio_codec {
+        AudioCodec::Copy => {
+            let Some(t) = src.filter(|_| !filtered) else {
+                return Err("Copying audio needs one track and no gain, normalising or channel change".into());
+            };
+            if !audio_copy_fits(c, &t.codec) {
+                return Err(format!("{} audio can't be copied into {}", t.codec.to_uppercase(), c.label()));
+            }
+            true
+        }
+        AudioCodec::Auto => !filtered && !size_goal && o.audio_kbps.is_none() && src.is_some_and(|t| audio_copy_fits(c, &t.codec)),
+        _ => false,
+    };
+    if copy {
+        return Ok((s(&["-c:a", "copy"]), src.and_then(|t| t.bitrate).map(|b| (b / 1000) as u32)));
+    }
+    let (codec, name) = match o.audio_codec {
+        AudioCodec::Aac => ("aac", "AAC"),
+        AudioCodec::Opus => ("libopus", "Opus"),
+        AudioCodec::Mp3 => ("libmp3lame", "MP3"),
+        _ if c == Container::Webm => ("libopus", "Opus"),
+        _ => ("aac", "AAC"),
+    };
+    let ok = match codec {
+        "libopus" => c != Container::Mov,
+        _ => c != Container::Webm,
+    };
+    if !ok {
+        return Err(format!("{} can't hold {name} audio", c.label()));
+    }
+    if !caps.has(codec) {
+        return Err(format!("This ffmpeg build has no {codec} encoder"));
+    }
+    let mut kbps = o.audio_kbps.map(|k| k.clamp(32, 320)).unwrap_or(auto_kbps);
+    if codec == "libmp3lame" {
+        kbps = snap_mp3(kbps);
+    }
+    Ok((audio_encode(codec, kbps, am.channels, o.channels), Some(kbps)))
+}
 
 /// Containers a stream copy can go into, by codec.
 fn copy_container(p: &Probe, audio_codecs: &[&str]) -> &'static str {
@@ -613,6 +863,10 @@ fn copy_container(p: &Probe, audio_codecs: &[&str]) -> &'static str {
     }
 }
 
+fn even(x: f64) -> u32 {
+    ((x / 2.0).round() as u32).max(1) * 2
+}
+
 /// Build the plan for `opts` on the file described by `p`.
 pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> {
     if !(o.start.is_finite() && o.end.is_finite()) || o.start < 0.0 {
@@ -625,7 +879,7 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
     if length < 0.04 {
         return Err("Select a longer range".into());
     }
-    let amap = audio_mapping(p, o.audio)?;
+    let amap = audio_mapping(p, o)?;
     let mut plan = Plan {
         ext: "mp4",
         length,
@@ -650,6 +904,7 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             }
             Some((mb * 1e6) as u64)
         }
+        Goal::Bitrate { kbps: 0 } => return Err("Enter a bitrate".into()),
         _ => None,
     };
     plan.target_bytes = target;
@@ -659,12 +914,10 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
 
     if o.goal == Goal::Copy {
         let Some(v) = &p.video else { return Err("Keep original quality needs a video stream".into()) };
-        let audio_codecs: Vec<&str> = match o.audio {
-            AudioSel::Mute => vec![],
-            AudioSel::Track { index } => p.audio.get(index).map(|a| vec![a.codec.as_str()]).unwrap_or_default(),
-            AudioSel::Mix if p.audio.len() == 1 => vec![p.audio[0].codec.as_str()],
-            // Several tracks are mixed and encoded to AAC.
-            AudioSel::Mix => vec![],
+        let reencode_audio = amap.as_ref().is_some_and(|a| a.graph.is_some() || o.channels != Channels::Auto);
+        let audio_codecs: Vec<&str> = match &amap {
+            Some(a) if a.tracks.len() == 1 && !reencode_audio => vec![p.audio[a.tracks[0]].codec.as_str()],
+            _ => vec![],
         };
         plan.ext = copy_container(p, &audio_codecs);
         plan.vmap = Some("0:v:0".into());
@@ -674,12 +927,12 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         }
         match amap {
             None => plan.audio = s(&["-an"]),
-            Some((m, g, ch)) => {
-                plan.amap = Some(m);
-                if let Some(g) = g {
-                    plan.audio_graph = Some(g);
+            Some(a) => {
+                plan.amap = Some(a.map);
+                if reencode_audio {
+                    plan.audio_graph = a.graph;
                     let codec = if plan.ext == "webm" { "libopus" } else { "aac" };
-                    plan.audio = audio_encode(codec, 160, ch);
+                    plan.audio = audio_encode(codec, 160, a.channels, o.channels);
                     plan.summary.audio_kbps = Some(160);
                 } else {
                     plan.audio = s(&["-c:a", "copy"]);
@@ -697,38 +950,44 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         plan.summary.estimated_bytes = copy_bytes;
         return Ok(plan);
     }
-
     match o.format {
         Format::Mp3 | Format::M4a => {
-            let (m, g, ch) = match amap {
+            let a = match amap {
                 Some(x) => x,
                 None if p.audio.is_empty() => return Err("This clip has no audio".into()),
-                None => return Err("Audio is muted; turn it on to export audio".into()),
+                None => return Err("No audio track is selected".into()),
             };
             let (ext, codec) = if o.format == Format::Mp3 { ("mp3", "libmp3lame") } else { ("m4a", "aac") };
             if !caps.has(codec) {
                 return Err(format_unavailable(o.format, caps).unwrap_or_default());
             }
-            let kbps = match o.goal {
+            let user = o.audio_kbps.map(|k| k.clamp(32, 320));
+            let mut kbps = match o.goal {
                 Goal::Size { .. } => {
                     let max = (target.unwrap_or(0) as f64 * 8.0 * SAFETY / length / 1000.0).min(320.0);
                     if max < 32.0 {
                         return Err(format!("Too small for {} of audio", fmt_time(length)));
                     }
+                    let max = user.map(|u| (u as f64).min(max)).unwrap_or(max);
                     if codec == "libmp3lame" {
-                        MP3_RATES.iter().copied().filter(|r| *r as f64 <= max).max().unwrap_or(32)
+                        snap_mp3(max as u32)
                     } else {
                         max.floor() as u32
                     }
                 }
-                Goal::Quality { level } => [192, 128, 96][level as usize],
+                Goal::Quality { level } => user.unwrap_or([192, 128, 96][level as usize]),
+                Goal::Crf { .. } => user.unwrap_or(128),
+                Goal::Bitrate { kbps } => kbps.clamp(32, 320),
                 Goal::Copy => unreachable!(),
             };
+            if codec == "libmp3lame" {
+                kbps = snap_mp3(kbps);
+            }
             plan.ext = ext;
-            plan.amap = Some(m);
-            plan.audio_graph = g;
+            plan.amap = Some(a.map);
+            plan.audio_graph = a.graph;
             plan.video = s(&["-vn"]);
-            plan.audio = audio_encode(codec, kbps, ch);
+            plan.audio = audio_encode(codec, kbps, a.channels, o.channels);
             if ext == "m4a" {
                 plan.muxer = s(&["-movflags", "+faststart"]);
             }
@@ -753,10 +1012,11 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             }
             .min(src_fps)
             .min(50.0);
-            let mut width = match o.resolution {
-                Pick::Auto => 480.min(display.0),
-                Pick::Source => display.0,
-                Pick::Value(h) => scaled(display, h.min(display.0.min(display.1))).0,
+            let mut width = match (o.width.filter(|w| *w > 0), o.resolution) {
+                (Some(w), _) => even(w as f64).min(display.0),
+                (None, Pick::Auto) => 480.min(display.0),
+                (None, Pick::Source) => display.0,
+                (None, Pick::Value(h)) => scaled(display, h.min(display.0.min(display.1))).0,
             };
             // Size-goal retries: 80% of the width per step, and fewer frames from the second step.
             for k in 0..o.gif_step {
@@ -787,30 +1047,88 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
     // Video formats.
     let codec = format_codec(o.format).ok_or("Unknown format")?;
     let v = p.video.as_ref().ok_or("This file has no video; pick MP3 or M4A")?;
-    if format_unavailable(o.format, caps).is_some() && !(codec == Codec::H264 && o.gpu && pick_encoder(codec, true, caps).is_some()) {
+    let picked = pick_encoder(codec, &o.encoder, o.gpu, caps);
+    if format_unavailable(o.format, caps).is_some() && !(codec == Codec::H264 && picked.as_deref().is_some_and(is_hw)) {
         return Err(format_unavailable(o.format, caps).unwrap_or_default());
     }
-    let enc = pick_encoder(codec, o.gpu, caps).ok_or_else(|| format!("No {} encoder available", codec.label()))?;
-    let webm = o.format == Format::WebmVp9;
-    let acodec = if webm { "libopus" } else { "aac" };
-    if amap.is_some() && !caps.has(acodec) {
-        return Err(format!("This ffmpeg build has no {acodec} encoder"));
-    }
-    let display = v.display_size();
-    let src_short = display.0.min(display.1);
-    let src_fps = v.fps.max(1.0);
-    let steps = ladder(src_short, src_fps, o.resolution, o.fps);
+    let enc = picked.ok_or_else(|| format!("No {} encoder available", codec.label()))?;
+    let container = container_for(o.format, o.container)?;
+    let webm = container == Container::Webm;
     let has_audio = amap.is_some();
+    let size_goal = matches!(o.goal, Goal::Size { .. });
+    let src_fps = v.fps.max(1.0);
+
+    // Picture: crop, then rotate/flip, then (below) frame rate and scale.
+    let mut chain: Vec<String> = Vec::new();
+    let mut disp = v.display_size();
+    if let Some(c) = o.crop.filter(|c| *c != Crop::default()) {
+        if c.left + c.right + 16 > disp.0 || c.top + c.bottom + 16 > disp.1 {
+            return Err("The crop leaves less than 16 px".into());
+        }
+        let (w, h) = ((disp.0 - c.left - c.right) & !1, (disp.1 - c.top - c.bottom) & !1);
+        chain.push(format!("crop={w}:{h}:{}:{}", c.left, c.top));
+        disp = (w, h);
+    }
+    match o.rotate % 360 {
+        0 => {}
+        90 => {
+            chain.push("transpose=1".into());
+            disp = (disp.1, disp.0);
+        }
+        180 => chain.extend(s(&["hflip", "vflip"])),
+        270 => {
+            chain.push("transpose=2".into());
+            disp = (disp.1, disp.0);
+        }
+        _ => return Err("Rotation must be 0, 90, 180 or 270".into()),
+    }
+    if o.flip_h {
+        chain.push("hflip".into());
+    }
+    if o.flip_v {
+        chain.push("vflip".into());
+    }
+    let src_short = disp.0.min(disp.1);
+    let custom: Option<(u32, u32)> = match (o.width.filter(|x| *x > 0), o.height.filter(|x| *x > 0)) {
+        (None, None) => None,
+        (Some(w), Some(h)) => Some((even(w as f64), even(h as f64))),
+        (Some(w), None) => Some((even(w as f64), even(w as f64 * disp.1 as f64 / disp.0 as f64))),
+        (None, Some(h)) => Some((even(h as f64 * disp.0 as f64 / disp.1 as f64), even(h as f64))),
+    };
+    if custom.is_some_and(|(w, h)| w > 8192 || h > 8192) {
+        return Err("The size is limited to 8192 px a side".into());
+    }
+    let steps = match custom {
+        Some((w, h)) => ladder(w.min(h), src_fps, Pick::Value(w.min(h)), o.fps),
+        None => ladder(src_short, src_fps, o.resolution, o.fps),
+    };
+    let size_at = |short: u32| custom.unwrap_or_else(|| scaled(disp, short));
+    let user_akbps = o.audio_kbps.map(|k| k.clamp(32, 320));
+    let akbps_table = |l: usize| user_akbps.unwrap_or(if webm { [128, 112, 96][l] } else { [192, 160, 128][l] });
+    let two_pass = |enc: &str| {
+        if o.passes < 2 {
+            return TwoPass::No;
+        }
+        match enc {
+            "libx264" | "libvpx-vp9" => TwoPass::Ffmpeg,
+            "libx265" => TwoPass::X265,
+            _ => TwoPass::No,
+        }
+    };
 
     let (short, fps) = match o.goal {
         Goal::Size { .. } => {
-            let (video_bps, audio_bps) = split_budget(target.unwrap_or(0), length, has_audio)?;
+            let override_kbps = match (o.audio_codec, &amap) {
+                (AudioCodec::Copy, Some(a)) if a.tracks.len() == 1 => Some(p.audio[a.tracks[0]].bitrate.map(|b| (b / 1000) as u32).unwrap_or(128)),
+                _ => user_akbps,
+            };
+            let (video_bps, audio_bps) = split_budget(target.unwrap_or(0), length, has_audio, override_kbps)?;
             let src_cap = v.bitrate.or(p.bitrate.map(|b| b.saturating_sub(audio_bps))).map(|b| (b as f64).max(MIN_VIDEO_BPS));
             let video_bps = video_bps.min(src_cap.unwrap_or(f64::MAX)).min(MAX_VIDEO_BPS);
             let pick = steps
                 .iter()
                 .copied()
-                .find(|(sh, f)| bpp(video_bps, scaled(display, *sh), *f) >= codec.min_bpp())
+                .find(|(sh, f)| bpp(video_bps, size_at(*sh), *f) >= codec.min_bpp())
                 .unwrap_or_else(|| *steps.last().unwrap_or(&(src_short, src_fps)));
             plan.rate = Rate::Bitrate(video_bps as u64);
             plan.summary.video_kbps = Some((video_bps / 1000.0) as u32);
@@ -819,25 +1137,51 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
             }
             plan.summary.estimated_bytes = Some(((video_bps + audio_bps as f64) * length / 8.0) as u64);
             plan.summary.estimate_exact = true;
-            plan.summary.copy_fits = copy_bytes.is_some_and(|b| (b as f64) <= target.unwrap_or(0) as f64 * SAFETY)
-                && copy_container(p, &p.audio.iter().take(1).map(|a| a.codec.as_str()).collect::<Vec<_>>()) == "mp4";
-            plan.two_pass = match enc.as_str() {
-                "libx264" | "libvpx-vp9" => TwoPass::Ffmpeg,
-                "libx265" => TwoPass::X265,
-                _ => TwoPass::No,
+            let first_audio: Vec<&str> = match &amap {
+                Some(a) if a.tracks.len() == 1 => vec![p.audio[a.tracks[0]].codec.as_str()],
+                _ => vec![],
             };
+            plan.summary.copy_fits = copy_bytes.is_some_and(|b| (b as f64) <= target.unwrap_or(0) as f64 * SAFETY) && copy_container(p, &first_audio) == "mp4";
+            plan.two_pass = two_pass(&enc);
             pick
         }
-        Goal::Quality { level } => {
+        Goal::Bitrate { kbps } => {
+            let video_bps = (kbps as f64 * 1000.0).clamp(MIN_VIDEO_BPS, MAX_VIDEO_BPS);
+            let pick = steps
+                .iter()
+                .copied()
+                .find(|(sh, f)| bpp(video_bps, size_at(*sh), *f) >= codec.min_bpp())
+                .unwrap_or_else(|| *steps.last().unwrap_or(&(src_short, src_fps)));
+            let akbps = akbps_table(1);
+            plan.rate = Rate::Bitrate(video_bps as u64);
+            plan.summary.video_kbps = Some((video_bps / 1000.0) as u32);
+            if has_audio {
+                plan.summary.audio_kbps = Some(akbps);
+            }
+            plan.summary.estimated_bytes = Some(((video_bps + if has_audio { akbps as f64 * 1000.0 } else { 0.0 }) * length / 8.0) as u64);
+            plan.summary.estimate_exact = true;
+            plan.two_pass = two_pass(&enc);
+            pick
+        }
+        Goal::Quality { .. } | Goal::Crf { .. } => {
+            let (crf, level_idx, est_scale) = match o.goal {
+                Goal::Quality { level } => (level_crf(&enc, level), level as usize, 1.0),
+                Goal::Crf { value } => {
+                    // Roughly 2x the bits for every 6 CRF steps below the medium level.
+                    (value, 1, 2f64.powf((level_crf(&enc, Level::Medium) as f64 - value as f64) / 6.0))
+                }
+                _ => unreachable!(),
+            };
+            let level = [Level::High, Level::Medium, Level::Low][level_idx];
             let pick = steps.first().copied().unwrap_or((src_short, src_fps));
-            let out = if pick.0 < src_short { scaled(display, pick.0) } else { display };
-            let est_bps = (codec.quality_bpp(level) * out.0 as f64 * out.1 as f64 * pick.1)
+            let out = if custom.is_some() || pick.0 < src_short { size_at(pick.0) } else { disp };
+            let est_bps = (codec.quality_bpp(level) * est_scale * out.0 as f64 * out.1 as f64 * pick.1)
                 .min(v.bitrate.map(|b| b as f64 * 1.1).unwrap_or(f64::MAX));
-            plan.rate = match quality_args(&enc, level) {
+            plan.rate = match crf_args(&enc, crf) {
                 Some(a) => Rate::Fixed(a),
                 None => Rate::Bitrate(est_bps.max(MIN_VIDEO_BPS) as u64),
             };
-            let akbps = if webm { [128, 112, 96][level as usize] } else { [192, 160, 128][level as usize] };
+            let akbps = akbps_table(level_idx);
             if has_audio {
                 plan.summary.audio_kbps = Some(akbps);
             }
@@ -847,18 +1191,22 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         Goal::Copy => unreachable!(),
     };
 
-    let mut chain: Vec<String> = Vec::new();
     if fps + 0.01 < src_fps {
         chain.push(format!("fps={}", fmt_fps(fps)));
     }
-    let out = if short < src_short {
-        chain.push(if display.0 >= display.1 { format!("scale=-2:{short}") } else { format!("scale={short}:-2") });
-        scaled(display, short)
+    let out = if let Some(c) = custom {
+        if c != disp {
+            chain.push(format!("scale={}:{}", c.0, c.1));
+        }
+        c
+    } else if short < src_short {
+        chain.push(if disp.0 >= disp.1 { format!("scale=-2:{short}") } else { format!("scale={short}:-2") });
+        scaled(disp, short)
     } else {
-        if display.0 % 2 == 1 || display.1 % 2 == 1 {
+        if disp.0 % 2 == 1 || disp.1 % 2 == 1 {
             chain.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
         }
-        (display.0 / 2 * 2, display.1 / 2 * 2)
+        (disp.0 / 2 * 2, disp.1 / 2 * 2)
     };
     if chain.is_empty() {
         plan.vmap = Some("0:v:0".into());
@@ -866,17 +1214,19 @@ pub fn build(p: &Probe, o: &ExportOptions, caps: &Caps) -> Result<Plan, String> 
         plan.video_graph = Some(format!("[0:v:0]{}[v]", chain.join(",")));
         plan.vmap = Some("[v]".into());
     }
-    plan.video = encoder_base(&enc);
+    plan.video = encoder_base(&enc, o.speed, matches!(container, Container::Mp4 | Container::Mov));
     match amap {
         None => plan.audio = s(&["-an"]),
-        Some((m, g, ch)) => {
-            plan.amap = Some(m);
-            plan.audio_graph = g;
-            plan.audio = audio_encode(acodec, plan.summary.audio_kbps.unwrap_or(128), ch);
+        Some(a) => {
+            let (args, kbps) = audio_out(p, o, &a, container, plan.summary.audio_kbps.unwrap_or(128), size_goal, caps)?;
+            plan.summary.audio_kbps = kbps.or(plan.summary.audio_kbps.filter(|_| size_goal));
+            plan.amap = Some(a.map);
+            plan.audio_graph = a.graph;
+            plan.audio = args;
         }
     }
-    plan.ext = if webm { "webm" } else { "mp4" };
-    if !webm {
+    plan.ext = container.ext();
+    if matches!(container, Container::Mp4 | Container::Mov) {
         plan.muxer = s(&["-movflags", "+faststart"]);
     }
     plan.summary.action = match plan.two_pass {
@@ -985,27 +1335,27 @@ mod tests {
         assert!(Pick::try_from("0".to_string()).is_err());
         assert!(Pick::try_from("big".to_string()).is_err());
         let o: ExportOptions = serde_json::from_str(
-            r#"{"start":1,"end":2,"goal":{"kind":"size","mb":10},"resolution":"720","fps":"auto","format":"webm-vp9","audio":{"kind":"track","index":1},"gpu":false}"#,
+            r#"{"start":1,"end":2,"goal":{"kind":"size","mb":10},"resolution":"720","fps":"auto","format":"webm-vp9","audio":[1],"gpu":false}"#,
         )
         .unwrap();
-        assert_eq!((o.resolution, o.format, o.audio, o.goal), (Pick::Value(720), Format::WebmVp9, AudioSel::Track { index: 1 }, Goal::Size { mb: 10.0 }));
+        assert_eq!((o.resolution, o.format, o.audio, o.goal), (Pick::Value(720), Format::WebmVp9, Some(vec![1]), Goal::Size { mb: 10.0 }));
     }
 
     #[test]
     fn budget_maths() {
         // 30 s into 10 MB: 2.56 Mbps total, 128k audio.
-        let (v, a) = split_budget(10_000_000, 30.0, true).unwrap();
+        let (v, a) = split_budget(10_000_000, 30.0, true, None).unwrap();
         assert_eq!(a, 128_000);
         assert!((v + a as f64 - 10_000_000.0 * 8.0 * SAFETY / 30.0).abs() < 1.0);
         // Low budgets get less audio.
-        assert_eq!(split_budget(10_000_000, 300.0, true).unwrap().1, 64_000);
-        assert_eq!(split_budget(10_000_000, 30.0, false).unwrap().1, 0);
+        assert_eq!(split_budget(10_000_000, 300.0, true, None).unwrap().1, 64_000);
+        assert_eq!(split_budget(10_000_000, 30.0, false, None).unwrap().1, 0);
         // Impossible.
-        let e = split_budget(1_000_000, 600.0, true).unwrap_err();
+        let e = split_budget(1_000_000, 600.0, true, None).unwrap_err();
         assert!(e.contains("too small for 10:00") && e.contains("needs at least"), "{e}");
         // Total bits always within the safety margin.
         for (mb, len) in [(10.0, 30.0), (10.0, 300.0), (50.0, 61.0), (500.0, 3600.0)] {
-            let (v, a) = split_budget((mb * 1e6) as u64, len, true).unwrap();
+            let (v, a) = split_budget((mb * 1e6) as u64, len, true, None).unwrap();
             assert!((v + a as f64) * len / 8.0 <= mb * 1e6 * SAFETY + 1.0);
         }
     }
@@ -1048,7 +1398,7 @@ mod tests {
     fn size_goal_h264_two_pass_exact_argv() {
         let p = clip(120.0, 1920, 1080, 60.0, vec![track("aac", 2)]);
         let plan = build(&p, &opts(10.0, 40.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
-        let (v, _) = split_budget(10_000_000, 30.0, true).unwrap();
+        let (v, _) = split_budget(10_000_000, 30.0, true, None).unwrap();
         let vk = (v / 1000.0).round() as u64;
         assert_eq!(plan.ext, "mp4");
         assert_eq!(plan.summary.action, "Two-pass H.264");
@@ -1075,12 +1425,12 @@ mod tests {
             format!("{HEAD} -i in put.mkv -t 10.000 -filter_complex [0:a:0][0:a:1]amix=inputs=2:duration=longest:normalize=0[a] -map 0:v:0 -map [a] -c:v libx264 -preset medium -pix_fmt yuv420p -crf 23 -c:a aac -b:a 160k -ac 2 -movflags +faststart out.x")
         );
         let mut o = opts(0.0, 10.0, Goal::Quality { level: Level::High }, Format::Mp4H264);
-        o.audio = AudioSel::Track { index: 1 };
+        o.audio = Some(vec![1]);
         let a = &argv(&build(&p, &o, &caps()).unwrap())[0];
-        assert!(a.contains("-map 0:v:0 -map 0:a:1") && a.contains("-crf 20") && a.contains("-b:a 192k -ac 2"), "{a}");
-        o.audio = AudioSel::Track { index: 2 };
+        assert!(a.contains("-map 0:v:0 -map 0:a:1") && a.contains("-crf 20") && a.contains("-c:a copy"), "{a}");
+        o.audio = Some(vec![2]);
         assert!(build(&p, &o, &caps()).unwrap_err().contains("track 3"));
-        o.audio = AudioSel::Mute;
+        o.audio = Some(vec![]);
         assert!(argv(&build(&p, &o, &caps()).unwrap())[0].contains(" -an "));
         // Two-pass size goal with mixing: pass 1 has no audio graph.
         let plan = build(&p, &opts(0.0, 10.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
@@ -1127,8 +1477,8 @@ mod tests {
         let m4a = build(&p, &opts(0.0, 10.0, Goal::Quality { level: Level::High }, Format::M4a), &caps()).unwrap();
         assert_eq!(argv(&m4a)[0], format!("{HEAD} -i in put.mkv -t 10.000 -map 0:a:0 -vn -c:a aac -b:a 192k -movflags +faststart out.x"));
         let mut muted = opts(0.0, 10.0, q, Format::Mp3);
-        muted.audio = AudioSel::Mute;
-        assert!(build(&p, &muted, &caps()).unwrap_err().contains("muted"));
+        muted.audio = Some(vec![]);
+        assert!(build(&p, &muted, &caps()).unwrap_err().contains("No audio"));
     }
 
     #[test]
@@ -1233,5 +1583,245 @@ mod tests {
         let taken = [dir.join("a-clip.mp4"), dir.join("a-clip-2.mp4")];
         assert_eq!(unique_path(dir, "a-clip", "mp4", |p| taken.iter().any(|t| t == p)), dir.join("a-clip-3.mp4"));
         assert_eq!(unique_path(dir, "b", "gif", |_| false), dir.join("b.gif"));
+    }
+
+    fn q(l: Level) -> Goal {
+        Goal::Quality { level: l }
+    }
+
+    #[test]
+    fn track_lists_mix_only_the_ticked_tracks() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![track("aac", 2), track("aac", 2), track("aac", 2)]);
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.audio = Some(vec![2, 0, 2]);
+        let a = &argv(&build(&p, &o, &caps()).unwrap())[0];
+        assert!(a.contains("[0:a:0][0:a:2]amix=inputs=2:duration=longest:normalize=0[a]") && !a.contains("0:a:1"), "{a}");
+        o.audio = None;
+        assert!(argv(&build(&p, &o, &caps()).unwrap())[0].contains("amix=inputs=3"));
+        o.audio = Some(vec![1]);
+        let a = &argv(&build(&p, &o, &caps()).unwrap())[0];
+        assert!(a.contains("-map 0:a:1") && a.contains("-c:a copy") && !a.contains("amix"), "{a}");
+        o.audio = Some(vec![]);
+        assert!(argv(&build(&p, &o, &caps()).unwrap())[0].contains(" -an "));
+        o.audio = Some(vec![3]);
+        assert!(build(&p, &o, &caps()).unwrap_err().contains("track 4"));
+        // Copy goal: a mix of two tracks is re-encoded, one track is copied.
+        o.goal = Goal::Copy;
+        o.audio = Some(vec![0, 2]);
+        let a = &argv(&build(&p, &o, &caps()).unwrap())[0];
+        assert!(a.contains("[0:a:0][0:a:2]amix") && a.contains("-c:v copy -c:a aac -b:a 160k"), "{a}");
+    }
+
+    #[test]
+    fn custom_size_fps_rotate_flip_and_crop() {
+        let p = clip(60.0, 1920, 1080, 60.0, vec![]);
+        let g = |o: &ExportOptions| argv(&build(&p, o, &caps()).unwrap())[0].clone();
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.width = Some(853);
+        o.height = Some(479);
+        o.fps = Pick::Value(24);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height, plan.summary.fps), (Some(854), Some(480), Some(24.0)));
+        assert!(g(&o).contains("-filter_complex [0:v:0]fps=24,scale=854:480[v]"));
+        // One side keeps the aspect; custom fps never goes above the source.
+        o.height = None;
+        o.width = Some(640);
+        o.fps = Pick::Value(120);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height, plan.summary.fps), (Some(640), Some(360), Some(60.0)));
+        o.width = Some(9000);
+        assert!(build(&p, &o, &caps()).is_err());
+        // Rotate 90: portrait output, short side scales.
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.rotate = 90;
+        o.resolution = Pick::Value(720);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(720), Some(1280)));
+        assert!(g(&o).contains("[0:v:0]transpose=1,scale=720:-2[v]"), "{}", g(&o));
+        o.rotate = 270;
+        assert!(g(&o).contains("transpose=2"));
+        o.rotate = 180;
+        o.flip_h = true;
+        assert!(g(&o).contains("hflip,vflip,hflip"));
+        o.rotate = 45;
+        assert!(build(&p, &o, &caps()).is_err());
+        // Crop first, then everything else sees the cropped size.
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.crop = Some(Crop { left: 100, top: 0, right: 101, bottom: 80 });
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.width, plan.summary.height), (Some(1718), Some(1000)));
+        assert!(g(&o).contains("[0:v:0]crop=1718:1000:100:0[v]"));
+        o.crop = Some(Crop { left: 1910, ..Crop::default() });
+        assert!(build(&p, &o, &caps()).unwrap_err().contains("crop"));
+    }
+
+    #[test]
+    fn crf_bitrate_speed_and_passes() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![]);
+        let g = |o: &ExportOptions| argv(&build(&p, o, &caps()).unwrap());
+        let mut o = opts(0.0, 10.0, Goal::Crf { value: 31 }, Format::Mp4H264);
+        assert!(g(&o)[0].contains("-preset medium -pix_fmt yuv420p -crf 31"));
+        o.speed = Speed::Fastest;
+        assert!(g(&o)[0].contains("-preset veryfast"));
+        o.speed = Speed::Smallest;
+        assert!(g(&o)[0].contains("-preset slow"));
+        // Higher CRF estimates fewer bytes.
+        let mut est = |v: u32| {
+            o.goal = Goal::Crf { value: v };
+            build(&p, &o, &caps()).unwrap().summary.estimated_bytes.unwrap()
+        };
+        assert!(est(18) > est(23) && est(23) > est(32));
+        o.goal = Goal::Crf { value: 99 };
+        assert!(g(&o)[0].contains("-crf 51"));
+        // Average bitrate: two passes by default, one when asked.
+        o.goal = Goal::Bitrate { kbps: 2500 };
+        let a = g(&o);
+        assert_eq!(a.len(), 2);
+        assert!(a[1].contains("-b:v 2500k -pass 2"), "{}", a[1]);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!((plan.summary.video_kbps, plan.target_bytes), (Some(2500), None));
+        o.passes = 1;
+        let a = g(&o);
+        assert_eq!(a.len(), 1);
+        assert!(a[0].contains("-b:v 2500k") && !a[0].contains("-pass"));
+        o.goal = Goal::Bitrate { kbps: 0 };
+        assert!(build(&p, &o, &caps()).is_err());
+        // Size goals: two passes by default, one on request; x265 and VP9 follow the same switch.
+        for f in [Format::Mp4H264, Format::Mp4H265, Format::WebmVp9] {
+            let mut o = opts(0.0, 10.0, Goal::Size { mb: 5.0 }, f);
+            assert_eq!(g(&o).len(), 2, "{f:?}");
+            o.passes = 1;
+            assert_eq!(g(&o).len(), 1, "{f:?}");
+        }
+        let mut o = opts(0.0, 10.0, Goal::Size { mb: 5.0 }, Format::Mp4Av1);
+        o.speed = Speed::Fastest;
+        assert!(g(&o)[0].contains("-preset 10"));
+    }
+
+    #[test]
+    fn encoder_choice() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![]);
+        let mut c = caps();
+        c.hw = vec!["h264_nvenc".into(), "h264_qsv".into()];
+        let mut o = opts(0.0, 10.0, Goal::Size { mb: 5.0 }, Format::Mp4H264);
+        let enc = |o: &ExportOptions| build(&p, o, &c).unwrap().encoder.unwrap();
+        assert_eq!(enc(&o), "h264_nvenc");
+        o.encoder = "h264_qsv".into();
+        assert_eq!(enc(&o), "h264_qsv");
+        o.encoder = "cpu".into();
+        assert_eq!(enc(&o), "libx264");
+        o.encoder = "h264_amf".into();
+        assert_eq!(enc(&o), "h264_nvenc");
+        // Hardware encoders take one pass whatever the setting says.
+        o.encoder = "auto".into();
+        assert_eq!(argv(&build(&p, &o, &c).unwrap()).len(), 1);
+        o.speed = Speed::Fastest;
+        assert!(argv(&build(&p, &o, &c).unwrap())[0].contains("-preset p3"));
+    }
+
+    #[test]
+    fn audio_options() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![track("aac", 2), track("aac", 2)]);
+        let g = |o: &ExportOptions| argv(&build(&p, o, &caps()).unwrap())[0].clone();
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.audio = Some(vec![0]);
+        o.gain_db = -3.5;
+        assert!(g(&o).contains("-filter_complex [0:a:0]volume=-3.5dB[a] -map 0:v:0 -map [a] "), "{}", g(&o));
+        assert!(g(&o).contains("-c:a aac -b:a 160k"));
+        o.gain_db = 0.0;
+        o.normalize = true;
+        assert!(g(&o).contains("[0:a:0]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[a]"));
+        o.audio = None;
+        o.gain_db = 6.0;
+        assert!(g(&o).contains("amix=inputs=2:duration=longest:normalize=0,volume=6dB,loudnorm"));
+        // Codec, bitrate and channels.
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        o.audio = Some(vec![0]);
+        o.audio_codec = AudioCodec::Opus;
+        o.audio_kbps = Some(96);
+        o.channels = Channels::Mono;
+        assert!(g(&o).contains("-c:a libopus -b:a 96k -ac 1 -movflags"), "{}", g(&o));
+        o.audio_codec = AudioCodec::Mp3;
+        o.audio_kbps = Some(150);
+        o.channels = Channels::Stereo;
+        assert!(g(&o).contains("-c:a libmp3lame -b:a 128k -ac 2"));
+        // Copy needs one track and no processing.
+        o.audio_codec = AudioCodec::Copy;
+        o.channels = Channels::Auto;
+        assert!(g(&o).contains("-c:a copy"));
+        o.normalize = true;
+        assert!(build(&p, &o, &caps()).unwrap_err().contains("Copying audio"));
+        o.normalize = false;
+        o.audio = None;
+        assert!(build(&p, &o, &caps()).is_err());
+        // A size goal uses the chosen audio bitrate in its budget.
+        let mut o = opts(0.0, 30.0, Goal::Size { mb: 10.0 }, Format::Mp4H264);
+        o.audio_kbps = Some(64);
+        let plan = build(&p, &o, &caps()).unwrap();
+        assert_eq!(plan.summary.audio_kbps, Some(64));
+        assert!(argv(&plan)[1].contains("-b:a 64k"));
+        // Audio-only formats take the same track, gain and bitrate options.
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::M4a);
+        o.audio = Some(vec![1]);
+        o.gain_db = 2.0;
+        o.audio_kbps = Some(256);
+        assert!(g(&o).contains("[0:a:1]volume=2dB[a] -map [a] -vn -c:a aac -b:a 256k"), "{}", g(&o));
+    }
+
+    #[test]
+    fn container_rules() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![track("aac", 2)]);
+        let g = |o: &ExportOptions| build(&p, o, &caps());
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264);
+        for (c, ext) in [(Container::Mkv, "mkv"), (Container::Mov, "mov"), (Container::Mp4, "mp4")] {
+            o.container = Some(c);
+            assert_eq!(g(&o).unwrap().ext, ext);
+        }
+        o.container = Some(Container::Mkv);
+        assert!(!argv(&g(&o).unwrap())[0].contains("faststart"));
+        o.container = Some(Container::Webm);
+        assert_eq!(g(&o).unwrap_err(), "H.264 can't go in WebM");
+        // WebM takes Opus only; MP4 and MOV differ on Opus.
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::WebmVp9);
+        assert!(argv(&g(&o).unwrap())[0].contains("-c:a libopus"));
+        o.audio_codec = AudioCodec::Aac;
+        assert_eq!(g(&o).unwrap_err(), "WebM can't hold AAC audio");
+        o.audio_codec = AudioCodec::Auto;
+        o.container = Some(Container::Mp4);
+        assert_eq!(g(&o).unwrap().ext, "mp4");
+        let mut o = opts(0.0, 10.0, q(Level::Medium), Format::Mp4H265);
+        o.container = Some(Container::Mov);
+        assert!(argv(&g(&o).unwrap())[0].contains("-tag:v hvc1"));
+        o.container = Some(Container::Mkv);
+        assert!(!argv(&g(&o).unwrap())[0].contains("hvc1"));
+        o.container = Some(Container::Mov);
+        o.audio_codec = AudioCodec::Opus;
+        assert_eq!(g(&o).unwrap_err(), "MOV can't hold Opus audio");
+        assert_eq!(containers_for(Format::Mp4Av1), &[Container::Mp4, Container::Mkv, Container::Webm]);
+    }
+
+    #[test]
+    fn obs_clip_under_10_mb_picks_720p60() {
+        // 2560x1440 @ 60, 165 Mbps, 21 s: 10 MB is about 3.6 Mbps in all.
+        let mut p = clip(21.0, 2560, 1440, 60.0, vec![track("aac", 2)]);
+        p.size = 434_000_000;
+        p.video.as_mut().unwrap().bitrate = Some(165_000_000);
+        let plan = build(&p, &opts(0.0, 21.0, Goal::Size { mb: 10.0 }, Format::Mp4H264), &caps()).unwrap();
+        let s = &plan.summary;
+        assert_eq!((s.width, s.height, s.fps), (Some(1280), Some(720), Some(60.0)));
+        let total = (s.video_kbps.unwrap() + s.audio_kbps.unwrap()) as f64;
+        assert!((3400.0..3700.0).contains(&total), "{total}");
+        assert!(s.estimated_bytes.unwrap() <= 10_000_000);
+        assert!(!s.copy_fits);
+    }
+
+    #[test]
+    fn command_line_is_quoted() {
+        let p = clip(60.0, 1280, 720, 30.0, vec![]);
+        let plan = build(&p, &opts(0.0, 10.0, q(Level::Medium), Format::Mp4H264), &caps()).unwrap();
+        let c = plan.command_line(Path::new("/v/my clip.mkv"), Path::new("output.mp4"));
+        assert!(c.starts_with("ffmpeg -hide_banner") && c.contains("-i \"/v/my clip.mkv\"") && c.ends_with("output.mp4"), "{c}");
+        let two = build(&p, &opts(0.0, 10.0, Goal::Size { mb: 5.0 }, Format::Mp4H264), &caps()).unwrap();
+        assert_eq!(two.command_line(Path::new("a.mp4"), Path::new("o.mp4")).matches("ffmpeg ").count(), 2);
     }
 }
