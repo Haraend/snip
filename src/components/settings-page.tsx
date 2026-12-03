@@ -1,6 +1,6 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Download, ExternalLink, FolderOpen, FolderSearch, Keyboard, RefreshCw, RotateCcw } from "lucide-react";
+import { BookOpen, Download, ExternalLink, FolderOpen, FolderSearch, Keyboard, RefreshCw, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { DownloadProgress, locateFfmpeg, useFfmpegDownload } from "@/components/ffmpeg-setup";
@@ -101,12 +101,14 @@ export function SettingsPage({
   onSave,
   onRecheck,
   onShortcuts,
+  onGuide,
 }: {
   info: AppInfo;
   tools: ToolsStatus | null;
   onSave: (s: Settings) => Promise<void>;
   onRecheck: () => Promise<void>;
   onShortcuts: () => void;
+  onGuide: () => void;
 }) {
   const s = info.settings;
   const save = (patch: Partial<Settings>) => onSave({ ...s, ...patch }).catch((e) => toast.error(errorText(e)));
@@ -214,6 +216,12 @@ export function SettingsPage({
 
           <Section title="About">
             <Card>
+              <SettingRow title="Guide">
+                <Button size="sm" onClick={onGuide}>
+                  <BookOpen />
+                  Open
+                </Button>
+              </SettingRow>
               <SettingRow title="Keyboard shortcuts">
                 <Button size="sm" onClick={onShortcuts}>
                   <Keyboard />

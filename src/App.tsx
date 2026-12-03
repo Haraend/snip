@@ -12,6 +12,7 @@ import { describeFrame, type Frame } from "@/lib/frame";
 import * as H from "@/lib/history";
 import { FfmpegSetup } from "@/components/ffmpeg-setup";
 import { Player, type PlayerHandle, type PlayerStatus } from "@/components/player";
+import { GuidePage } from "@/components/guide-page";
 import { QueuePage } from "@/components/queue-page";
 import { QuitDialog } from "@/components/quit-dialog";
 import { SettingsPage } from "@/components/settings-page";
@@ -41,7 +42,7 @@ const LIST_KEY = "snip.list";
 const FRAME_KEY = "snip.frame";
 const NARROW = 1000;
 
-type View = "player" | "settings" | "queue";
+type View = "player" | "settings" | "queue" | "guide";
 
 function useWindowWidth() {
   const [w, setW] = useState(window.innerWidth);
@@ -549,6 +550,11 @@ export default function App() {
         list.current?.refresh();
         return;
       }
+      if (e.key === "F1") {
+        e.preventDefault();
+        setView((v) => (v === "guide" ? "player" : "guide"));
+        return;
+      }
       if (e.key === "Escape" && view !== "player" && !isTyping(e.target)) {
         setView("player");
         return;
@@ -835,7 +841,9 @@ export default function App() {
           }}
         />
       ) : view === "settings" && info ? (
-        <SettingsPage info={info} tools={tools} onSave={saveSettings} onRecheck={recheck} onShortcuts={() => setShortcuts(true)} />
+        <SettingsPage info={info} tools={tools} onSave={saveSettings} onRecheck={recheck} onShortcuts={() => setShortcuts(true)} onGuide={() => setView("guide")} />
+      ) : view === "guide" ? (
+        <GuidePage />
       ) : view === "queue" ? (
         <QueuePage queue={queue} />
       ) : (

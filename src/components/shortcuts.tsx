@@ -127,6 +127,7 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
       [[[mod, "1…9"]], "Go to a pinned folder"],
       [[[mod, "0"]], "Go to Exports"],
       [[[mod, "Shift", ","]], "Settings"],
+      [[["F1"]], "Guide"],
       [[[mod, "Shift", "P"]], "Pin / unpin the folder"],
       [[[mod, "Shift", "T"]], "Theme: system / light / dark"],
       [[["?"]], "This list"],
