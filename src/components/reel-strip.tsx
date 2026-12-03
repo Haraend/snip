@@ -8,7 +8,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import { fileUrl } from "@/lib/api";
 import { length, type Reel, type ReelPiece } from "@/lib/reel";
 import { formatTime } from "@/lib/time";
-import { cn } from "@/lib/utils";
+import { cn, revealX } from "@/lib/utils";
 
 export interface Fade {
   on: boolean;
@@ -46,7 +46,7 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
   const press = useRef<{ from: number; x: number; started: boolean } | null>(null);
   const [text, setText] = useState(String(fade.seconds));
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the selection or the piece count changes
-  useEffect(() => selectedRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" }), [reel.selected, reel.list.length]);
+  useEffect(() => revealX(row.current, selectedRef.current), [reel.selected, reel.list.length]);
   useEffect(() => setText(String(fade.seconds)), [fade.seconds]);
   if (reel.list.length === 0) return null;
 
@@ -92,7 +92,7 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
   const note = problem ?? (fade.on ? fadeBlocked : null);
 
   return (
-    <div className="flex min-w-0 flex-col gap-1 border-b border-line pb-2" role="group" aria-label="Reel">
+    <div className="flex min-w-0 flex-col gap-1" role="group" aria-label="Reel">
       <div className="flex min-w-0 items-center gap-2">
         <span className="shrink-0 text-sm font-medium text-fg" title={summary}>
           Reel

@@ -291,6 +291,8 @@ export function Player({
           </div>
         )}
       </div>
+      {/* The export bar draws the reel strip here. */}
+      <div id="reel-slot" className="shrink-0" />
       <div className="@container shrink-0 border-t border-line">
         <Timeline
           duration={hasMedia ? duration : 0}

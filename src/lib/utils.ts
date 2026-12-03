@@ -37,3 +37,16 @@ export function formatEta(seconds: number): string {
   if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
   return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
 }
+
+/**
+ * Scroll `el` into view inside `scroller`, horizontally only. Unlike `scrollIntoView` this
+ * never scrolls any other ancestor: Chromium scrolls `overflow: hidden` ancestors too, which
+ * shifts the whole window.
+ */
+export function revealX(scroller: HTMLElement | null, el: HTMLElement | null) {
+  if (!scroller || !el) return;
+  const s = scroller.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.left < s.left) scroller.scrollLeft -= s.left - r.left;
+  else if (r.right > s.right) scroller.scrollLeft += r.right - s.right;
+}

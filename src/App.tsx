@@ -623,7 +623,7 @@ export default function App() {
     <AppShell
       sidebar={
         <Sidebar>
-          <SidebarHeader icon={<Scissors />} name="Snip" />
+          <SidebarHeader icon={<Scissors />} name="Snip" trailing={info && <span className="text-xs text-fg-faint tabular">{info.version}</span>} />
           <SidebarSection label="Locations">
             {folders.map((f) => (
               <FolderItem key={f} path={f} active={view === "player" && dir === f} onClick={() => go(f)} action={{ icon: <X />, label: "Remove from sidebar", run: () => void setFolders(folders.filter((x) => x !== f)) }} />

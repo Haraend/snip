@@ -4,13 +4,13 @@ import { Button } from "@/components/ui/button";
 import { Tooltip } from "@/components/ui/tooltip";
 import type { Segments } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
-import { cn } from "@/lib/utils";
+import { cn, revealX } from "@/lib/utils";
 
 /** One chip per segment, in time order. Takes no room while there is a single segment. */
 export function SegmentStrip({ segments, onActivate, onRemove }: { segments: Segments; onActivate: (i: number) => void; onRemove: (i: number) => void }) {
   const active = useRef<HTMLDivElement>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the active one changes
-  useEffect(() => active.current?.scrollIntoView({ block: "nearest", inline: "nearest" }), [segments.active]);
+  useEffect(() => revealX(active.current?.parentElement ?? null, active.current), [segments.active]);
   if (segments.list.length < 2) return null;
   return (
     <div className="flex gap-1 overflow-x-auto px-3 pb-2" role="list" aria-label="Segments">

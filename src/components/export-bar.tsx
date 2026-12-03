@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { CircleCheck, Clipboard, ExternalLink, FolderOpen, SlidersHorizontal, X } from "lucide-react";
 import { type Ref, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { ExportDialog } from "@/components/export-dialog";
@@ -378,25 +379,56 @@ export function ExportBar({
   const allPresets = [...BUILTIN_PRESETS, ...prefs.presets];
   const summary = summaryText(s, prefs.goal.kind, copy, gif, batch ? batchEstimate(batch) : undefined);
 
+  // The reel strip is drawn above the timeline, in a slot the player provides.
+  const [reelSlot, setReelSlot] = useState<HTMLElement | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: look the slot up again when the strip appears
+  useEffect(() => setReelSlot(document.getElementById("reel-slot")), [reel.list.length]);
+
   return (
     <div className="@container flex shrink-0 flex-col gap-2 border-t border-line px-3 py-2">
-      <ReelStrip
-        reel={reel}
-        missing={missing}
-        fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
-        fadeBlocked={fadeBlocked}
-        onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
-        summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
-        problem={reelProblem}
-        busy={reelBlocked && !reelProblem}
-        canUpdate={canUpdate}
-        onSelect={onSelectPiece}
-        onRemove={onRemovePiece}
-        onMove={onMovePiece}
-        onUpdate={onUpdatePiece}
-        onClear={onClearReel}
-        onExport={() => void startReel()}
-      />
+      {reel.list.length > 0 &&
+        (reelSlot
+          ? createPortal(
+              <div className="border-t border-line px-3 py-2">
+              <ReelStrip
+                reel={reel}
+                missing={missing}
+                fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
+                fadeBlocked={fadeBlocked}
+                onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
+                summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
+                problem={reelProblem}
+                busy={reelBlocked && !reelProblem}
+                canUpdate={canUpdate}
+                onSelect={onSelectPiece}
+                onRemove={onRemovePiece}
+                onMove={onMovePiece}
+                onUpdate={onUpdatePiece}
+                onClear={onClearReel}
+                onExport={() => void startReel()}
+              />
+              </div>,
+              reelSlot,
+            )
+          : (
+          <ReelStrip
+            reel={reel}
+            missing={missing}
+            fade={{ on: fadeCfg.on, seconds: fadeCfg.seconds }}
+            fadeBlocked={fadeBlocked}
+            onFade={(f: Fade) => onPrefs({ ...prefs, reelFade: f })}
+            summary={reelPreview?.summary ? summaryText(reelPreview.summary, prefs.goal.kind, copy, gif, null) + ` · ${formatTime(reelPreview.summary.length)}` : `${formatTime(reelTotal(reel, fade))}`}
+            problem={reelProblem}
+            busy={reelBlocked && !reelProblem}
+            canUpdate={canUpdate}
+            onSelect={onSelectPiece}
+            onRemove={onRemovePiece}
+            onMove={onMovePiece}
+            onUpdate={onUpdatePiece}
+            onClear={onClearReel}
+            onExport={() => void startReel()}
+          />
+            ))}
       {result && <ResultRow result={result} onDismiss={() => setResult(null)} />}
       <div className="flex flex-wrap items-center gap-2">
         {multi && (

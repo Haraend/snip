@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { CrashScreen } from "./components/crash";
 import { Toaster } from "./components/ui/toaster";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { applyTheme } from "./lib/theme";
@@ -16,7 +17,9 @@ window.addEventListener("contextmenu", (e) => {
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <TooltipProvider delayDuration={400}>
-      <App />
+      <CrashScreen>
+        <App />
+      </CrashScreen>
       {/* Top right, under the header: the export controls sit in the bottom-right corner. */}
       <Toaster position="top-right" offset={{ top: 56, right: 16 }} />
     </TooltipProvider>
