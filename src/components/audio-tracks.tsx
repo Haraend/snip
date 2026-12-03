@@ -11,7 +11,7 @@ export const MODE_LABEL: Record<AudioMode, string> = { mix: "Mix into one", sepa
 
 /**
  * One checkbox per audio track; with two or more ticked, a choice at the bottom between mixing them into
- * one track and keeping each. The menu stays open while ticking; it closes on a click outside or Escape.
+ * one track and keeping each. With several tracks, "All tracks" on top ticks or clears them all. The menu stays open while ticking; it closes on a click outside or Escape.
  * `reason` greys the trigger out and says why; `note` is shown under the mode choice.
  */
 export function AudioTracksMenu({
@@ -44,7 +44,9 @@ export function AudioTracksMenu({
   open?: boolean;
   onOpenChange?: (v: boolean) => void;
 }) {
-  const several = tickedCount(tracks.length, value) >= 2;
+  const ticked = tickedCount(tracks.length, value);
+  const several = ticked >= 2;
+  const all = ticked === tracks.length;
   const noSeparate = separateWhy(format);
   return (
     <Why reason={reason} className={className}>
@@ -55,6 +57,14 @@ export function AudioTracksMenu({
           {!compact && <ChevronDown className="size-3.5 shrink-0 text-fg-faint" />}
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="min-w-64">
+          {tracks.length > 1 && (
+            <>
+              <DropdownMenuTickItem checked={all} onSelect={(e) => e.preventDefault()} onCheckedChange={() => onChange(all ? [] : tracks.map((_, i) => i))}>
+                All tracks
+              </DropdownMenuTickItem>
+              <DropdownMenuSeparator />
+            </>
+          )}
           {tracks.map((t, i) => (
             <DropdownMenuTickItem
               // biome-ignore lint/suspicious/noArrayIndexKey: tracks are positional

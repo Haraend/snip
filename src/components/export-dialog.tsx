@@ -467,6 +467,12 @@ export function ExportDialog({
                 {audioTracks.length > 0 && (
                   <Why reason={trackReason} className="self-start">
                     <div className="flex min-w-0 flex-col">
+                      {audioTracks.length > 1 && (
+                        <label className="flex h-7 min-w-0 items-center gap-2 text-xs text-fg-muted">
+                          <Checkbox checked={nTicked === audioTracks.length} disabled={!!trackReason} onCheckedChange={(on) => onTracks(on === true ? audioTracks.map((_, i) => i) : [])} />
+                          All tracks
+                        </label>
+                      )}
                       {audioTracks.map((t, i) => (
                         // biome-ignore lint/suspicious/noArrayIndexKey: tracks are positional
                         <label key={i} className="flex h-7 min-w-0 items-center gap-2 text-xs text-fg">
