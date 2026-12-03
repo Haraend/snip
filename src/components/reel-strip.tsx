@@ -1,27 +1,22 @@
-import { Blend, Trash2, X } from "lucide-react";
+import { Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Kbd } from "@/components/ui/misc";
-import { Switch } from "@/components/ui/switch";
+import { TransitionMenu } from "@/components/transition-menu";
 import { Tooltip } from "@/components/ui/tooltip";
-import { fileUrl } from "@/lib/api";
+import { fileUrl, type Transition } from "@/lib/api";
 import type { Reel, ReelVideo } from "@/lib/reel";
 import { formatTime } from "@/lib/time";
 import { cn, revealX } from "@/lib/utils";
 
-export interface Fade {
-  on: boolean;
-  seconds: number;
-}
-
 interface Props {
   reel: Reel;
   missing: string[];
-  fade: Fade;
-  /** Why the crossfade cannot be used right now. */
-  fadeBlocked: string | null;
-  onFade: (f: Fade) => void;
+  transition: Transition;
+  unavailable: string[];
+  /** Why transitions cannot be used right now. */
+  blocked: string | null;
+  onTransition: (t: Transition) => void;
   /** Resolution · fps · bitrate · size · length of the export. */
   summary: string;
   /** What stops Export reel, or null. */
@@ -39,16 +34,14 @@ interface Props {
 
 const DRAG_PX = 4;
 
-export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, problem, busy, info, totals, onSelect, onRemove, onMove, onClear, onExport }: Props) {
+export function ReelStrip({ reel, missing, transition, unavailable, blocked, onTransition, summary, problem, busy, info, totals, onSelect, onRemove, onMove, onClear, onExport }: Props) {
   const row = useRef<HTMLDivElement>(null);
   const selectedRef = useRef<HTMLDivElement>(null);
   // Dragging: `from` is the grabbed piece, `over` the place it would drop at.
   const [drag, setDrag] = useState<{ from: number; over: number } | null>(null);
   const press = useRef<{ from: number; x: number; started: boolean } | null>(null);
-  const [text, setText] = useState(String(fade.seconds));
   // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the selection or the piece count changes
   useEffect(() => revealX(row.current, selectedRef.current), [reel.selected, reel.list.length]);
-  useEffect(() => setText(String(fade.seconds)), [fade.seconds]);
   if (reel.list.length === 0) return null;
 
   const placeAt = (x: number) => {
@@ -83,14 +76,8 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
     else onSelect(p.from);
     setDrag(null);
   };
-  const commitSeconds = (v: string) => {
-    const n = Number.parseFloat(v.replace(",", "."));
-    if (n > 0 && n <= 10) onFade({ ...fade, seconds: Math.round(n * 100) / 100 });
-    else setText(String(fade.seconds));
-  };
-  const on = fade.on && !fadeBlocked;
   const counts = `${totals.videos} ${totals.videos === 1 ? "video" : "videos"} · ${totals.segments} ${totals.segments === 1 ? "segment" : "segments"}`;
-  const note = problem ?? (fade.on ? fadeBlocked : null);
+  const note = problem;
   const line = note ?? (summary ? `${counts} · ${summary}` : counts);
 
   return (
@@ -134,27 +121,7 @@ export function ReelStrip({ reel, missing, fade, fadeBlocked, onFade, summary, p
             />
           ))}
         </div>
-        <Tooltip label={fadeBlocked ?? <>Crossfade <Kbd>Alt</Kbd> <Kbd>C</Kbd></>}>
-          <label className={cn("flex shrink-0 items-center gap-2 text-xs", fadeBlocked ? "text-fg-faint" : "text-fg-muted")}>
-            <Switch checked={on} disabled={!!fadeBlocked} onCheckedChange={(v) => onFade({ ...fade, on: v })} aria-label="Crossfade" />
-            {!on && <Blend className="size-3.5 @xl:hidden" />}
-            <span className="hidden @xl:inline">Crossfade</span>
-          </label>
-        </Tooltip>
-        {on && (
-          <div className="flex shrink-0 items-center gap-1">
-            <Input
-              className="h-6 w-10 px-1 tabular"
-              inputMode="decimal"
-              aria-label="Crossfade length in seconds"
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              onBlur={(e) => commitSeconds(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && commitSeconds(e.currentTarget.value)}
-            />
-            <span className="text-xs text-fg-muted">s</span>
-          </div>
-        )}
+        <TransitionMenu value={transition} onChange={onTransition} unavailable={unavailable} blocked={blocked} showScope />
         <Tooltip label={<>Clear <Kbd>Alt</Kbd> <Kbd>Shift</Kbd> <Kbd>Delete</Kbd></>}>
           <Button variant="ghost" size="icon" className="shrink-0" aria-label="Clear the reel" onClick={onClear}>
             <Trash2 />

@@ -4,7 +4,8 @@
  * only. One video is selected. Every function is pure and returns the same object when nothing
  * changes.
  */
-import type { Segments } from "./segments.ts";
+import type { Piece as WirePiece, Transition, TransitionStyle } from "./api.ts";
+import { type Segment, type Segments, speedOf, volumeOf } from "./segments.ts";
 
 export interface ReelVideo {
   id: number;
@@ -31,6 +32,9 @@ export interface Piece {
   name: string;
   start: number;
   end: number;
+  /** Speed and volume of the segment (1 when absent). */
+  speed?: number;
+  volume?: number;
   /** Position of the video in the reel, and of the segment in the video (0-based), and how many it has. */
   video: number;
   segment: number;
@@ -40,12 +44,10 @@ export interface Piece {
 /** Frames in a filmstrip (the same count the player asks for). */
 export const STRIP_FRAMES = 48;
 
-/** Crossfade length when the switch is first turned on, in seconds. */
-export const DEFAULT_FADE = 0.5;
-
 export const empty = (): Reel => ({ list: [], selected: 0, nextId: 1 });
 
-export const length = (p: { start: number; end: number }): number => p.end - p.start;
+/** Length of a piece in the output (its range, sped up or slowed down). */
+export const length = (p: { start: number; end: number; speed?: number }): number => (p.end - p.start) / (p.speed ?? 1);
 
 export const indexOf = (r: Reel, input: string): number => r.list.findIndex((x) => x.input === input);
 
@@ -106,20 +108,49 @@ export const thumbIndex = (count = STRIP_FRAMES): number => Math.floor(count / 2
 /** The segments of each reel video, in reel order, as the pieces the export joins. A video without known segments exports whole. */
 export function flatten(r: Reel, segmentsOf: (input: string) => Segments | undefined): Piece[] {
   return r.list.flatMap((v, video) => {
-    const list = segmentsOf(v.input)?.list ?? [{ start: 0, end: v.source }];
-    return list.map((s, segment) => ({ input: v.input, name: v.name, start: s.start, end: s.end, video, segment, count: list.length }));
+    const list: Segment[] = segmentsOf(v.input)?.list ?? [{ start: 0, end: v.source }];
+    return list.map((s, segment) => ({
+      input: v.input,
+      name: v.name,
+      start: s.start,
+      end: s.end,
+      ...(speedOf(s) !== 1 ? { speed: speedOf(s) } : {}),
+      ...(volumeOf(s) !== 1 ? { volume: volumeOf(s) } : {}),
+      video,
+      segment,
+      count: list.length,
+    }));
   });
 }
 
-/** Total length of the exported video; each crossfade overlaps two neighbours by `fade` seconds. */
-export function total(pieces: Piece[], fade = 0): number {
-  const sum = pieces.reduce((n, p) => n + length(p), 0);
-  return Math.max(0, sum - Math.max(0, pieces.length - 1) * fade);
+/** The wire form of the pieces: what a join sends. */
+export const toPieces = (pieces: Piece[]): WirePiece[] =>
+  pieces.map((p) => ({ input: p.input, start: p.start, end: p.end, ...(p.speed ? { speed: p.speed } : {}), ...(p.volume !== undefined ? { volume: p.volume } : {}) }));
+
+/** Styles that overlap the two neighbours by their length. Cut and glitch join them end to end. */
+export const OVERLAPS: Record<TransitionStyle, boolean> = { cut: false, crossfade: true, black: true, flash: true, whip: true, zoom: true, glitch: false };
+
+/** Whether the transition applies between piece `i` and the next one. */
+export function joinsAt(pieces: Piece[], i: number, t: Pick<Transition, "style" | "scope">): boolean {
+  if (t.style === "cut" || i < 0 || i >= pieces.length - 1) return false;
+  return t.scope === "all" || pieces[i].video !== pieces[i + 1].video;
 }
 
-/** The first piece too short for a crossfade of `fade` seconds (it must last at least twice that), or null. */
-export function tooShort(pieces: Piece[], fade: number): { index: number; piece: Piece } | null {
-  if (fade <= 0 || pieces.length < 2) return null;
-  const index = pieces.findIndex((p) => length(p) < 2 * fade - 1e-9);
-  return index < 0 ? null : { index, piece: pieces[index] };
+/** Estimated length of the exported video: the pieces in a row, less each overlap. The backend's plan has the exact figure. */
+export function total(pieces: Piece[], t?: Transition): number {
+  const sum = pieces.reduce((n, p) => n + length(p), 0);
+  if (!t || !OVERLAPS[t.style] || t.seconds <= 0) return sum;
+  let overlaps = 0;
+  for (let i = 0; i < pieces.length - 1; i++) if (joinsAt(pieces, i, t)) overlaps++;
+  return Math.max(0, sum - overlaps * t.seconds);
+}
+
+/** A backend message that starts "Piece N" (1-based), with N turned into the piece's video and segment. */
+export function explainPiece(message: string, pieces: Piece[], single = false): string {
+  const m = /^Piece (\d+)\b/.exec(message);
+  if (!m) return message;
+  const p = pieces[Number(m[1]) - 1];
+  if (!p) return message;
+  const who = single ? `Segment ${p.segment + 1}` : `${p.name}${p.count > 1 ? ` segment ${p.segment + 1}` : ""}`;
+  return who + message.slice(m[0].length);
 }

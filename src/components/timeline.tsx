@@ -1,7 +1,8 @@
 import { GripHorizontal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { fileUrl } from "@/lib/api";
-import { activate, activeOf, hit, move, resize, type Segments } from "@/lib/segments";
+import { SegmentMarks } from "@/components/segment-strip";
+import { activate, activeOf, hit, isAltered, move, resize, type Segments } from "@/lib/segments";
 import { formatTime, tickStep } from "@/lib/time";
 import { cn } from "@/lib/utils";
 
@@ -199,6 +200,20 @@ export function Timeline({
             />
           ),
         )}
+        {duration > 0 &&
+          segments.list.map((x, i) =>
+            isAltered(x) ? (
+              <div
+                key={i}
+                className="pointer-events-none absolute inset-y-0 flex items-end overflow-hidden px-4 pb-1"
+                style={{ left: pct(x.start), width: `calc(${pct(x.end)} - ${pct(x.start)})` }}
+              >
+                <span className="rounded-sm bg-raised px-1 text-2xs leading-4 whitespace-nowrap text-fg">
+                  <SegmentMarks seg={x} />
+                </span>
+              </div>
+            ) : null,
+          )}
         {duration > 0 && (
           <>
             <div

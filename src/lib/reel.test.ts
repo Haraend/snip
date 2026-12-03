@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as R from "./reel.ts";
+import type { Transition, TransitionStyle } from "./api.ts";
 import type { Segments } from "./segments.ts";
 
 const video = (name: string, source = 60): R.NewVideo => ({ input: `/v/${name}.mp4`, name, source, thumb: null });
@@ -116,22 +117,37 @@ test("flatten gives every video's segments in reel order, and follows the segmen
   assert.deepEqual(R.flatten(R.empty(), () => undefined), []);
 });
 
-test("totals, with and without crossfade", () => {
-  const p = R.flatten(R.add(R.add(R.empty(), video("a")), video("b")), (i) => memory[i]); // 4 + 2 + 5
+const XF = (style: TransitionStyle, scope: "videos" | "all", seconds = 0.5): Transition => ({ style, scope, seconds });
+
+test("totals: overlaps by style and scope, speed in the lengths", () => {
+  const p = R.flatten(R.add(R.add(R.empty(), video("a")), video("b")), (i) => memory[i]); // a: 4 + 2, b: 5
   assert.equal(R.total(p), 11);
-  assert.equal(R.total(p, 0.5), 11 - 2 * 0.5);
-  assert.equal(R.total([], 0.5), 0);
-  assert.equal(R.total(p.slice(0, 1), 0.5), 4);
+  assert.equal(R.total(p, XF("crossfade", "all")), 11 - 2 * 0.5);
+  assert.equal(R.total(p, XF("crossfade", "videos")), 11 - 0.5, "only the a to b join is a video change");
+  assert.equal(R.total(p, XF("zoom", "videos", 1)), 10);
+  assert.equal(R.total(p, XF("cut", "all")), 11);
+  assert.equal(R.total(p, XF("glitch", "all")), 11, "glitch does not overlap");
+  assert.equal(R.total([], XF("crossfade", "all")), 0);
+  assert.equal(R.total(p.slice(0, 1), XF("crossfade", "all")), 4);
   assert.equal(R.length(p[1]), 2);
+  const fast = p.map((x, i) => (i === 0 ? { ...x, speed: 2 } : x));
+  assert.equal(R.length(fast[0]), 2);
+  assert.equal(R.total(fast), 9);
 });
 
-test("a piece shorter than twice the crossfade is named, with its segment", () => {
+test("flatten carries speed and volume, and toPieces sends them only when set", () => {
+  const sp: Segments = { list: [{ start: 0, end: 4, speed: 0.5 }, { start: 6, end: 8, volume: 0 }, { start: 9, end: 10 }], active: 0 };
+  const p = R.flatten(R.add(R.empty(), video("a")), () => sp);
+  assert.deepEqual(R.toPieces(p).map((x) => [x.speed, x.volume]), [[0.5, undefined], [undefined, 0], [undefined, undefined]]);
+  assert.deepEqual(JSON.parse(JSON.stringify(R.toPieces(p)[2])), { input: "/v/a.mp4", start: 9, end: 10 });
+  assert.equal(R.length(p[0]), 8);
+});
+
+test("a backend 'Piece N' message names the video and segment", () => {
   const p = R.flatten(R.add(R.add(R.empty(), video("a")), video("b")), (i) => memory[i]);
-  const bad = R.tooShort(p, 1.1);
-  assert.equal(bad?.index, 1);
-  assert.equal(bad?.piece.name, "a");
-  assert.equal(bad?.piece.segment, 1);
-  assert.equal(R.tooShort(p, 1), null);
-  assert.equal(R.tooShort(p, 0), null);
-  assert.equal(R.tooShort(p.slice(0, 1), 9), null);
+  assert.equal(R.explainPiece("Piece 2 is shorter than 2 × 1 s", p), "a segment 2 is shorter than 2 × 1 s");
+  assert.equal(R.explainPiece("Piece 3 is shorter than 2 × 1 s", p), "b is shorter than 2 × 1 s");
+  assert.equal(R.explainPiece("Piece 2 is shorter than 2 × 1 s", p, true), "Segment 2 is shorter than 2 × 1 s");
+  assert.equal(R.explainPiece("Piece 9 is bad", p), "Piece 9 is bad");
+  assert.equal(R.explainPiece("Transitions need re-encoding", p), "Transitions need re-encoding");
 });

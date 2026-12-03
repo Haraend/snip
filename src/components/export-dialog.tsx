@@ -1,6 +1,6 @@
 import { open as pickFolder } from "@tauri-apps/plugin-dialog";
 import { Copy, FolderOpen, Link2, Trash2, Unlink2 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { AudioTracksMenu } from "@/components/audio-tracks";
 import { Button } from "@/components/ui/button";
@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Segmented, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, type AudioCodec, type Channels, type Container, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
+import { api, type AudioCodec, type Channels, type Container, type Effects, errorText, type ExportPrefs, type Format, type PlanPreview, type Probe, type ToolsStatus } from "@/lib/api";
 import {
   BUILTIN_PRESETS, CONTAINER_LABEL, containersFor, containerTakes, even, FORMATS, framedSize, isAudioFormat, NOT_IN_BUILD, sameSettings, settingsOf, summaryText,
 } from "@/lib/export-prefs";
@@ -31,6 +31,34 @@ function Row({ label, hint, children }: { label: string; hint?: ReactNode; child
         {children}
         {hint && <div className="truncate text-2xs text-fg-faint">{hint}</div>}
       </div>
+    </div>
+  );
+}
+
+/** Seconds, 0 or empty is off. Applied on Enter or when the field loses focus. */
+function SecondsInput({ value, onChange, disabled, label }: { value: number; onChange: (v: number) => void; disabled: boolean; label: string }) {
+  const [text, setText] = useState(value > 0 ? String(value) : "");
+  useEffect(() => setText(value > 0 ? String(value) : ""), [value]);
+  const commit = (v: string) => {
+    const n = Number.parseFloat(v.replace(",", "."));
+    if (v.trim() === "") onChange(0);
+    else if (n >= 0 && n <= 30) onChange(Math.round(n * 100) / 100);
+    else setText(value > 0 ? String(value) : "");
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <Input
+        className="w-24 tabular"
+        inputMode="decimal"
+        aria-label={label}
+        placeholder="Off"
+        disabled={disabled}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && commit(e.currentTarget.value)}
+      />
+      <span className="text-xs text-fg-muted">s</span>
     </div>
   );
 }
@@ -91,6 +119,11 @@ export function ExportDialog({
   onExportDir: (dir: string | null) => void;
 }) {
   const [locked, setLocked] = useState(true);
+  const noFx = tools?.unavailableEffects ?? [];
+  // Why an effect cannot be set: stream copy, a picture effect on audio, or this ffmpeg build.
+  const fxWhy = (key: keyof Effects, picture: boolean): string | undefined =>
+    copy ? "Stream copy" : noFx.includes(key) ? NOT_IN_BUILD : picture && isAudioFormat(prefs.format) ? "Audio only" : undefined;
+  const fx = (patch: Partial<Effects>) => set({ effects: { ...prefs.effects, ...patch } });
   const [presetName, setPresetName] = useState("");
   const set = (patch: Partial<ExportPrefs>) => onPrefs({ ...prefs, ...patch });
   const s = preview?.summary;
@@ -183,6 +216,7 @@ export function ExportDialog({
           <TabsList>
             <TabsTrigger value="video">Video</TabsTrigger>
             <TabsTrigger value="audio">Audio</TabsTrigger>
+            <TabsTrigger value="effects">Effects</TabsTrigger>
             <TabsTrigger value="output">Output</TabsTrigger>
             <TabsTrigger value="presets">Presets</TabsTrigger>
           </TabsList>
@@ -428,6 +462,42 @@ export function ExportDialog({
               </Row>
               <Row label="Normalise loudness" hint="−16 LUFS">
                 <Switch checked={prefs.normalize} disabled={audioOff || prefs.audioCodec === "copy"} onCheckedChange={(v) => set({ normalize: v })} />
+              </Row>
+            </TabsContent>
+
+            <TabsContent value="effects" className="flex flex-col divide-y divide-line outline-none">
+              <Row label="Fade in" hint={fxWhy("fadeIn", false)}>
+                <SecondsInput label="Fade in seconds" value={prefs.effects.fadeIn} disabled={!!fxWhy("fadeIn", false)} onChange={(v) => fx({ fadeIn: v })} />
+              </Row>
+              <Row label="Fade out" hint={fxWhy("fadeOut", false)}>
+                <SecondsInput label="Fade out seconds" value={prefs.effects.fadeOut} disabled={!!fxWhy("fadeOut", false)} onChange={(v) => fx({ fadeOut: v })} />
+              </Row>
+              <Row label="Cinematic bars" hint={fxWhy("bars", true)}>
+                <div className="flex h-7 items-center">
+                  <Switch aria-label="Cinematic bars" checked={prefs.effects.bars} disabled={!!fxWhy("bars", true)} onCheckedChange={(v) => fx({ bars: v })} />
+                </div>
+              </Row>
+              <Row label="Colour boost" hint={fxWhy("pop", true)}>
+                <div className="flex h-7 items-center">
+                  <Switch aria-label="Colour boost" checked={prefs.effects.pop} disabled={!!fxWhy("pop", true)} onCheckedChange={(v) => fx({ pop: v })} />
+                </div>
+              </Row>
+              <Row label="Sharpen" hint={fxWhy("sharpen", true)}>
+                <div className="flex h-7 items-center">
+                  <Switch aria-label="Sharpen" checked={prefs.effects.sharpen} disabled={!!fxWhy("sharpen", true)} onCheckedChange={(v) => fx({ sharpen: v })} />
+                </div>
+              </Row>
+              <Row label="Vertical 9:16" hint={fxWhy("vertical", true)}>
+                <Segmented
+                  value={prefs.effects.vertical}
+                  onValueChange={(v) => fx({ vertical: v })}
+                  className={fxWhy("vertical", true) ? "pointer-events-none opacity-50" : undefined}
+                  options={[
+                    { value: "off", label: "Off" },
+                    { value: "crop", label: "Crop" },
+                    { value: "blur", label: "Blur fill" },
+                  ]}
+                />
               </Row>
             </TabsContent>
 

@@ -1,5 +1,6 @@
-import type { AudioTrack, Container, ExportPrefs, ExportSettings, Format, PlanPreview, Probe, SavedPreset } from "@/lib/api";
-import { formatBitrate, formatMB } from "@/lib/time";
+import type { AudioTrack, Container, Effects, ExportOptions, ExportPrefs, ExportSettings, Format, FilesOptions, PlanPreview, Probe, SavedPreset, ToolsStatus, Transition, TransitionStyle } from "./api.ts";
+import { speedOf, type Segment, volumeOf } from "./segments.ts";
+import { formatBitrate, formatMB } from "./time.ts";
 
 export const DEFAULT_SETTINGS: ExportSettings = {
   goal: { kind: "size", mb: 10 },
@@ -21,9 +22,102 @@ export const DEFAULT_SETTINGS: ExportSettings = {
   gainDb: 0,
   normalize: false,
   container: null,
+  effects: { fadeIn: 0, fadeOut: 0, bars: false, pop: false, sharpen: false, vertical: "off" },
 };
 
-export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [], reelFade: { on: false, seconds: 0.5 } };
+export const DEFAULT_TRANSITION: Transition = { style: "cut", seconds: 0.5, scope: "videos" };
+
+export const DEFAULT_PREFS: ExportPrefs = { ...DEFAULT_SETTINGS, presets: [], transition: DEFAULT_TRANSITION };
+
+/** Saved prefs (or a preset) from any earlier version, with every field present. Old crossfade on -> crossfade, off -> cut. */
+export function migratePrefs(saved: Partial<ExportPrefs> | null | undefined, base: ExportPrefs = DEFAULT_PREFS): ExportPrefs {
+  const p = { ...base, ...(saved ?? {}) } as ExportPrefs;
+  p.effects = { ...DEFAULT_SETTINGS.effects, ...(saved?.effects ?? {}) };
+  p.presets = (p.presets ?? []).map((x) => ({ ...x, settings: { ...x.settings, effects: { ...DEFAULT_SETTINGS.effects, ...(x.settings.effects ?? {}) } } }));
+  if (saved?.transition) p.transition = { ...DEFAULT_TRANSITION, ...saved.transition };
+  else if (saved?.reelFade) p.transition = { style: saved.reelFade.on ? "crossfade" : "cut", seconds: saved.reelFade.seconds > 0 ? saved.reelFade.seconds : 0.5, scope: "all" };
+  else p.transition = base.transition;
+  delete p.reelFade;
+  return p;
+}
+
+export const TRANSITIONS: { value: TransitionStyle; label: string }[] = [
+  { value: "cut", label: "Cut" },
+  { value: "crossfade", label: "Crossfade" },
+  { value: "black", label: "Dip to black" },
+  { value: "flash", label: "Flash" },
+  { value: "whip", label: "Whip" },
+  { value: "zoom", label: "Zoom" },
+  { value: "glitch", label: "Glitch" },
+];
+
+/** The next (1) or previous (-1) style, wrapping, skipping the ones this build cannot make. */
+export function cycleStyle(current: TransitionStyle, dir: 1 | -1, unavailable: string[] = []): TransitionStyle {
+  const all = TRANSITIONS.map((t) => t.value);
+  const at = all.indexOf(current);
+  for (let n = 1; n <= all.length; n++) {
+    const next = all[(((at + dir * n) % all.length) + all.length) % all.length];
+    if (next === "cut" || !unavailable.includes(next)) return next;
+  }
+  return current;
+}
+
+export const styleLabel = (v: TransitionStyle): string => TRANSITIONS.find((t) => t.value === v)?.label ?? v;
+
+// ---------- what an export sends ----------
+
+interface Caps {
+  /** Goal is stream copy: nothing can be applied. */
+  copy: boolean;
+  tools: Pick<ToolsStatus, "unavailableTransitions" | "unavailableEffects"> | null;
+}
+
+/** The effects that will really be applied: none for stream copy, none this build cannot make. */
+export function effectiveEffects(e: Effects, { copy, tools }: Caps): Effects {
+  if (copy) return { ...DEFAULT_SETTINGS.effects };
+  const no = tools?.unavailableEffects ?? [];
+  return {
+    fadeIn: no.includes("fadeIn") ? 0 : Math.max(0, e.fadeIn),
+    fadeOut: no.includes("fadeOut") ? 0 : Math.max(0, e.fadeOut),
+    bars: e.bars && !no.includes("bars"),
+    pop: e.pop && !no.includes("pop"),
+    sharpen: e.sharpen && !no.includes("sharpen"),
+    vertical: no.includes("vertical") ? "off" : e.vertical,
+  };
+}
+
+/** How many effects are on. */
+export const effectCount = (e: Effects): number => (e.fadeIn > 0 ? 1 : 0) + (e.fadeOut > 0 ? 1 : 0) + (e.bars ? 1 : 0) + (e.pop ? 1 : 0) + (e.sharpen ? 1 : 0) + (e.vertical !== "off" ? 1 : 0);
+
+/** The transition to send, or undefined for a plain cut (also for stream copy and styles this build cannot make). */
+export function effectiveTransition(t: Transition, { copy, tools }: Caps, scope: Transition["scope"] = t.scope): Transition | undefined {
+  if (copy || t.style === "cut" || (tools?.unavailableTransitions ?? []).includes(t.style) || !(t.seconds > 0)) return undefined;
+  return { style: t.style, seconds: t.seconds, scope };
+}
+
+type Base = Pick<ExportOptions, "start" | "end" | "audio" | "gpu">;
+
+/**
+ * The options of each export path. `single`: the open video's active segment, with its speed and volume.
+ * `separate`: one file per segment; the ranges carry speed and volume. `join`: the open video's segments in
+ * one file (transition between every two). `reel`: pieces of several videos (transition scope as set).
+ */
+export function exportOptions(path: "single" | "separate" | "join" | "reel", prefs: ExportPrefs, caps: Caps, base: Base, seg?: Segment): ExportOptions {
+  const o: ExportOptions = { ...settingsOf(prefs), ...base, effects: effectiveEffects(prefs.effects, caps) };
+  if (path === "single" && seg) {
+    o.playbackSpeed = speedOf(seg);
+    o.volume = volumeOf(seg);
+  } else if (path === "join" || path === "reel") {
+    const t = effectiveTransition(prefs.transition, caps, path === "join" ? "all" : undefined);
+    if (t) o.transition = t;
+  }
+  return o;
+}
+
+/** Options for whole-file exports: every file as it is, at normal speed and volume, with the effects. */
+export function filesOptions(prefs: ExportSettings, caps: Caps, gpu: boolean): FilesOptions {
+  return { ...settingsOf(prefs), effects: effectiveEffects(prefs.effects, caps), gpu, playbackSpeed: 1, volume: 1 };
+}
 
 const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof ExportSettings)[];
 
@@ -31,6 +125,7 @@ const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof ExportSettings)[];
 export function settingsOf(p: ExportSettings): ExportSettings {
   const out: Record<string, unknown> = {};
   for (const k of KEYS) out[k] = p[k];
+  out.effects = { ...DEFAULT_SETTINGS.effects, ...p.effects };
   return out as unknown as ExportSettings;
 }
 
