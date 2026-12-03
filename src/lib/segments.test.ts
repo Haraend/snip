@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlanPreview } from "./api.ts";
-import { activate, add, batchEstimate, combinePreviews, fit, full, hit, MIN_SEG, remove, resize, type Segments, setIn, setOut, step } from "./segments.ts";
+import { activate, add, batchEstimate, combinePreviews, fit, full, hit, MIN_SEG, move, parseLength, remove, resize, type Segments, setIn, setLength, setOut, step } from "./segments.ts";
 
 const D = 100;
 const seg = (list: [number, number][], active = 0): Segments => ({ list: list.map(([start, end]) => ({ start, end })), active });
@@ -130,4 +130,56 @@ test("several files make one preview and one size line", () => {
   const bad = combinePreviews([preview(1), preview(null, { summary: null, command: null, error: "Select a longer range" })]);
   assert.equal(bad.error, "File 2: Select a longer range");
   assert.equal(bad.summary, null);
+});
+
+test("move keeps the length and stops at the video and the neighbours", () => {
+  const s = seg([[10, 20], [40, 50], [70, 80]], 1);
+  assert.deepEqual(ranges(move(s, 1, 5, D)).at(1), [45, 55]);
+  assert.deepEqual(ranges(move(s, 1, -5, D)).at(1), [35, 45]);
+  assert.deepEqual(ranges(move(s, 1, -100, D)).at(1), [20, 30], "stops at the previous segment's end");
+  assert.deepEqual(ranges(move(s, 1, 100, D)).at(1), [60, 70], "stops at the next segment's start");
+  assert.deepEqual(ranges(move(seg([[10, 20]]), 0, -50, D)), [[0, 10]]);
+  assert.deepEqual(ranges(move(seg([[10, 20]]), 0, 500, D)), [[90, 100]]);
+  assert.equal(move(s, 1, 0, D), s);
+  const atStart = seg([[0, 10]]);
+  assert.equal(move(atStart, 0, -3, D), atStart);
+  assert.equal(move(s, 7, 1, D), s);
+  assert.equal(move(s, 1, Number.NaN, D), s);
+});
+
+test("move works on inactive segments and on empty ones", () => {
+  const s = seg([[10, 20], [40, 50]], 1);
+  const m = move(s, 0, 5, D);
+  assert.deepEqual(ranges(m), [[15, 25], [40, 50]]);
+  assert.equal(m.active, 1);
+  assert.deepEqual(ranges(move(seg([[30, 30]]), 0, 4, D)), [[34, 34]]);
+  assert.deepEqual(ranges(move(seg([[30, 30]]), 0, 400, D)), [[100, 100]]);
+  const tight = seg([[0, 10], [10, 20], [20, 30]]);
+  assert.equal(move(tight, 1, 3, D), tight, "no room either way");
+});
+
+test("setLength keeps the start, shifting it back when needed", () => {
+  const s = seg([[10, 20], [40, 50]], 0);
+  assert.deepEqual(ranges(setLength(s, 0, 5, D)).at(0), [10, 15]);
+  assert.deepEqual(ranges(setLength(s, 0, 25, D)).at(0), [10, 35]);
+  assert.deepEqual(ranges(setLength(s, 0, 35, D)).at(0), [5, 40], "the next segment is in the way: the start moves back");
+  assert.deepEqual(ranges(setLength(s, 0, 90, D)).at(0), [0, 40], "cannot fit: the longest that does");
+  assert.deepEqual(ranges(setLength(seg([[80, 90]]), 0, 30, D)), [[70, 100]]);
+  assert.deepEqual(ranges(setLength(seg([[80, 90]]), 0, 500, D)), [[0, 100]]);
+  const mid = seg([[10, 20], [30, 40], [60, 70]], 1);
+  assert.deepEqual(ranges(setLength(mid, 1, 100, D)).at(1), [20, 60]);
+  assert.deepEqual(ranges(setLength(s, 0, 0, D)).at(0), [10, 10 + MIN_SEG]);
+  assert.equal(setLength(s, 0, 10, D), s);
+  assert.equal(setLength(s, 0, Number.NaN, D), s);
+});
+
+test("parseLength reads seconds and clock times", () => {
+  assert.equal(parseLength("10"), 10);
+  assert.equal(parseLength(" 10.5 "), 10.5);
+  assert.equal(parseLength("10,5"), 10.5);
+  assert.equal(parseLength("1:30"), 90);
+  assert.equal(parseLength("0:07.5"), 7.5);
+  assert.equal(parseLength("1:02:03"), 3723);
+  assert.equal(parseLength(".5"), 0.5);
+  for (const bad of ["", "abc", "0", "-3", "1:2:3:4", "1:", ":30", "1e3", "5s"]) assert.equal(parseLength(bad), null, bad);
 });

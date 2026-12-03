@@ -60,6 +60,42 @@ export function resize(s: Segments, edge: "in" | "out", t: number, duration: num
   return replace(s, { start: a.start, end: Math.min(hi, Math.max(t, a.start + MIN_SEG)) });
 }
 
+/** Move segment `i` by `delta` seconds, keeping its length. It stops at the video's ends and at its neighbours. */
+export function move(s: Segments, i: number, delta: number, duration: number): Segments {
+  const x = s.list[i];
+  if (!x || !Number.isFinite(delta)) return s;
+  const { lo, hi } = room(s, i, duration);
+  const len = x.end - x.start;
+  const start = Math.min(Math.max(x.start + delta, lo), Math.max(lo, hi - len));
+  const end = start + len > hi ? hi : start + len;
+  if (start === x.start && end === x.end) return s;
+  return { ...s, list: s.list.map((y, k) => (k === i ? { start, end } : y)) };
+}
+
+/**
+ * Give segment `i` the length `seconds`, keeping its start. If that runs past the next segment
+ * (or the end of the video) the start moves back as far as needed; if it still cannot fit, the
+ * longest length that fits is used.
+ */
+export function setLength(s: Segments, i: number, seconds: number, duration: number): Segments {
+  const x = s.list[i];
+  if (!x || !Number.isFinite(seconds)) return s;
+  const { lo, hi } = room(s, i, duration);
+  const len = Math.min(Math.max(seconds, MIN_SEG), Math.max(0, hi - lo));
+  const start = Math.max(lo, Math.min(x.start, hi - len));
+  const end = start + len > hi ? hi : start + len;
+  if (start === x.start && end === x.end) return s;
+  return { ...s, list: s.list.map((y, k) => (k === i ? { start, end } : y)) };
+}
+
+/** "10", "10.5", "1:30", "1:02:03.5" to seconds; null when it is not a positive time. */
+export function parseLength(text: string): number | null {
+  const parts = text.trim().replace(",", ".").split(":");
+  if (parts.length > 3 || parts.some((p) => !/^(\d+(\.\d*)?|\.\d+)$/.test(p))) return null;
+  const secs = parts.reduce((total, p) => total * 60 + Number(p), 0);
+  return secs > 0 ? secs : null;
+}
+
 /**
  * A new segment from `t` to the next segment's start (or the end), which becomes active. Inside
  * a segment it splits that one at `t`. Null when there is no room for it.

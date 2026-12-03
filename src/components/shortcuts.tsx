@@ -33,6 +33,8 @@ export const SHORTCUT_GROUPS: { title: string; items: Entry[] }[] = [
       [[["N"]], "Add a segment at the playhead"],
       [[["Delete"], ["Backspace"]], "Delete the active segment"],
       [[["["], ["]"]], "Previous / next segment"],
+      [[[mod, "←"], [mod, "→"]], "Move the segment 1 s (Shift: 1 frame)"],
+      [[["D"]], "Type the segment length"],
       [[[mod, "J"]], "Separate files / one file"],
     ],
   },

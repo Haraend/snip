@@ -10,7 +10,7 @@ import { Slider } from "@/components/ui/slider";
 import { Tooltip } from "@/components/ui/tooltip";
 import { api, errorText, fileUrl, type OpenInfo, type Probe } from "@/lib/api";
 import { liveHeight, type PlayerStatus } from "@/lib/playback";
-import { activate, activeOf, add, remove, setIn, setOut, type Segments, step } from "@/lib/segments";
+import { activate, activeOf, add, move, parseLength, remove, setIn, setLength, setOut, type Segments, step } from "@/lib/segments";
 import { formatTime } from "@/lib/time";
 import { usePlayback } from "@/lib/use-playback";
 import { cn } from "@/lib/utils";
@@ -36,6 +36,9 @@ export interface PlayerHandle {
   /** Save the frame at the playhead as a PNG in the export folder. */
   grabFrame(): void;
   seekTo(seconds: number): void;
+  /** Move the active segment by one second, or one frame with `fine`. */
+  moveSegment(dir: -1 | 1, fine: boolean): void;
+  focusLength(): void;
 }
 
 export type { PlayerStatus };
@@ -94,6 +97,8 @@ export function Player({
   const [time, setTime] = useState(0);
   const [{ volume, muted }, setVol] = useState(loadVolume);
   const [loop, setLoop] = useState(false);
+  const lengthInput = useRef<HTMLInputElement>(null);
+  const [lengthText, setLengthText] = useState<string | null>(null);
   const scrubbing = useRef(false);
   const wasPlaying = useRef(false);
   const sel = activeOf(segments);
@@ -219,6 +224,18 @@ export function Player({
         );
       },
       seekTo: seek,
+      moveSegment: (dir, fine) => {
+        if (duration <= 0) return;
+        const cur = segRef.current;
+        const next = move(cur, cur.active, dir * (fine ? frame : 1), duration);
+        if (next === cur) return;
+        onSegments(next);
+        seek(activeOf(next).start);
+      },
+      focusLength: () => {
+        lengthInput.current?.focus();
+        lengthInput.current?.select();
+      },
       jumpIn: () => seek(selRef.current.start),
       jumpOut: () => seek(selRef.current.end),
       toggleMute: () => setVol((v) => ({ ...v, muted: !v.muted })),
@@ -373,10 +390,40 @@ export function Player({
                 Set out
               </Button>
             </Tooltip>
-            <span className="flex items-baseline gap-1 px-1 text-xs whitespace-nowrap" title="Selection length">
+            <label className="flex items-center gap-1 px-1 text-xs whitespace-nowrap" title="Segment length">
               <span className="hidden text-fg-faint @2xl:inline">Length</span>
-              <span className="min-w-12 text-right font-medium text-fg tabular">{formatTime(length)}</span>
-            </span>
+              <input
+                ref={lengthInput}
+                value={lengthText ?? formatTime(length)}
+                disabled={!ready}
+                spellCheck={false}
+                aria-label="Segment length"
+                className="h-6 w-16 rounded-sm border border-transparent bg-transparent px-1 text-right text-xs font-medium text-fg tabular outline-none transition-colors hover:bg-hover focus:border-accent focus:bg-raised"
+                onFocus={(e) => {
+                  setLengthText(formatTime(length));
+                  e.currentTarget.select();
+                }}
+                onBlur={() => setLengthText(null)}
+                onChange={(e) => setLengthText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.currentTarget.blur();
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    const secs = parseLength(e.currentTarget.value);
+                    if (secs !== null && duration > 0) {
+                      const next = setLength(segRef.current, segRef.current.active, secs, duration);
+                      if (next !== segRef.current) {
+                        onSegments(next);
+                        seek(activeOf(next).start);
+                      }
+                    }
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+            </label>
             <Tooltip label={<>Add segment at playhead <Kbd>N</Kbd></>}>
               <Button variant="ghost" size="icon" aria-label="Add segment" disabled={!ready} onClick={() => actions.addSegment()}>
                 <Plus />

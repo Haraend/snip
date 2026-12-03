@@ -396,6 +396,11 @@ export default function App() {
         exporter.current?.copyResult();
         return;
       }
+      if (mod && !e.altKey && view === "player" && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !isTyping(e.target)) {
+        e.preventDefault();
+        player.current?.moveSegment(e.key === "ArrowLeft" ? -1 : 1, e.shiftKey);
+        return;
+      }
       if (mod && !e.altKey && chordRef.current(e)) {
         e.preventDefault();
         return;
@@ -468,6 +473,7 @@ export default function App() {
         Escape: () => (document.activeElement as HTMLElement | null)?.blur(),
         p: () => p.playSelection(),
         n: () => p.addSegment(),
+        d: () => p.focusLength(),
         Delete: () => p.removeSegment(),
         Backspace: () => p.removeSegment(),
         "[": () => p.prevSegment(),
